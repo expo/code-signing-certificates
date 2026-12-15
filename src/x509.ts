@@ -44,13 +44,29 @@ export class CodeSigningCertificate {
         ? asn1.decodePEM(pemOrDER, ['CERTIFICATE', 'X509 CERTIFICATE', 'TRUSTED CERTIFICATE'])
         : Buffer.from(pemOrDER);
     const { parsed } = asn1.parseSignedASN(der, 'certificate', asn1X509.Certificate);
-    const inner = asn1.signatureParameters(parsed.tbsCertificate.signature);
-    const outer = asn1.signatureParameters(parsed.signatureAlgorithm);
-    if (JSON.stringify(inner) !== JSON.stringify(outer))
-      throw new Error('Certificate signature algorithms do not match');
-    asn1.validateRSAAlgorithm(parsed.tbsCertificate.subjectPublicKeyInfo.algorithm);
+    const keyAlgorithm = asn1.isMLDSA87(parsed.tbsCertificate.subjectPublicKeyInfo.algorithm)
+      ? 'ml-dsa-87'
+      : 'rsa';
+    if (keyAlgorithm === 'ml-dsa-87') {
+      // An ML-DSA-87 key is accepted only in a certificate that is also signed with ML-DSA-87.
+      // Certificates that mix RSA and ML-DSA are rejected in both directions.
+      const inner = asn1.isMLDSA87(parsed.tbsCertificate.signature);
+      const outer = asn1.isMLDSA87(parsed.signatureAlgorithm);
+      if (inner !== outer) throw new Error('Certificate signature algorithms do not match');
+      if (!inner) throw new Error('Expected ML-DSA-87 certificate signature');
+      asn1.assertMLDSA87Supported();
+    } else {
+      const inner = asn1.signatureParameters(parsed.tbsCertificate.signature);
+      const outer = asn1.signatureParameters(parsed.signatureAlgorithm);
+      if (JSON.stringify(inner) !== JSON.stringify(outer))
+        throw new Error('Certificate signature algorithms do not match');
+      asn1.validateRSAAlgorithm(parsed.tbsCertificate.subjectPublicKeyInfo.algorithm);
+    }
     const native = new crypto.X509Certificate(der);
-    assert(native.publicKey.asymmetricKeyType === 'rsa', 'Expected RSA public key');
+    assert(
+      native.publicKey.asymmetricKeyType === keyAlgorithm,
+      keyAlgorithm === 'rsa' ? 'Expected RSA public key' : 'Expected ML-DSA-87 public key'
+    );
     if (!native.raw.equals(der))
       throw new Error('Certificate encoding does not match native representation');
     this.#validity = {

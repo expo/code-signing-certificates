@@ -10,6 +10,8 @@ const rsaOID = '1.2.840.113549.1.1.1';
 const pssOID = '1.2.840.113549.1.1.10';
 const sha256RSAOID = '1.2.840.113549.1.1.11';
 const mgf1OID = '1.2.840.113549.1.1.8';
+// id-ml-dsa-87 (FIPS 204). RFC 9881 uses it for both the public key and the signature.
+const mlDSA87OID = '2.16.840.1.101.3.4.3.19';
 export const keyUsageOID = '2.5.29.15';
 export const extendedKeyUsageOID = '2.5.29.37';
 const parseOptions = { parseEmbedded: false };
@@ -82,20 +84,21 @@ class EncodedSequence extends asn1js.Sequence {
 }
 
 export function signedDER(content: unknown, signingKey: crypto.KeyObject): Buffer {
-  assert(
-    signingKey.type === 'private' && signingKey.asymmetricKeyType === 'rsa',
-    'Expected RSA private key'
-  );
+  const algorithm = signatureAlgorithm(signingKey);
   const bytes = encodeASN(content);
-  const signature = crypto.sign('sha256', bytes, {
-    key: signingKey,
-    padding: crypto.constants.RSA_PKCS1_PADDING,
-  });
+  const signature =
+    signingKey.asymmetricKeyType === 'ml-dsa-87'
+      ? // Pure ML-DSA with an empty context string, as RFC 9881 requires for certificates.
+        crypto.sign(null, bytes, signingKey)
+      : crypto.sign('sha256', bytes, {
+          key: signingKey,
+          padding: crypto.constants.RSA_PKCS1_PADDING,
+        });
   return Buffer.from(
     new asn1js.Sequence({
       value: [
         new EncodedSequence(bytes),
-        asn1Schema.AsnSerializer.toASN(rsaSHA256()),
+        asn1Schema.AsnSerializer.toASN(algorithm),
         new asn1js.BitString({ valueHex: byteUtils.toArrayBuffer(signature) }),
       ],
     }).toBER(false)
@@ -107,6 +110,73 @@ export function rsaSHA256(): asn1X509.AlgorithmIdentifier {
     algorithm: sha256RSAOID,
     parameters: Uint8Array.of(5, 0).buffer,
   });
+}
+
+/**
+ * The signature algorithm this package uses when it signs with the given private key.
+ */
+export function signatureAlgorithm(signingKey: crypto.KeyObject): asn1X509.AlgorithmIdentifier {
+  assert(signingKey.type === 'private', 'Expected RSA or ML-DSA-87 private key');
+  if (signingKey.asymmetricKeyType === 'ml-dsa-87') {
+    return new asn1X509.AlgorithmIdentifier({ algorithm: mlDSA87OID });
+  }
+  assert(signingKey.asymmetricKeyType === 'rsa', 'Expected RSA or ML-DSA-87 private key');
+  return rsaSHA256();
+}
+
+/**
+ * Whether an algorithm identifier is id-ml-dsa-87. RFC 9881 requires its parameters to be absent,
+ * for public keys and for signatures alike.
+ */
+export function isMLDSA87(algorithm: asn1X509.AlgorithmIdentifier): boolean {
+  if (algorithm.algorithm !== mlDSA87OID) return false;
+  // The schema parser reports an explicit NULL as `null`, which RFC 9881 forbids as well.
+  if (algorithm.parameters !== undefined) {
+    throw new Error('Invalid ML-DSA-87 algorithm parameters');
+  }
+  return true;
+}
+
+let mlDSA87Supported: boolean | undefined;
+
+/**
+ * Whether this Node.js runtime can create, sign with and verify ML-DSA-87 keys.
+ * Node.js gained ML-DSA in 24.7.0, so this is false on the older runtimes this package supports.
+ */
+export function isMLDSA87Supported(): boolean {
+  if (mlDSA87Supported === undefined) {
+    try {
+      // Probe the capability instead of comparing versions, so that other runtimes are judged
+      // by what they can do.
+      crypto.generateKeyPairSync('ml-dsa-87');
+      mlDSA87Supported = true;
+    } catch {
+      mlDSA87Supported = false;
+    }
+  }
+  return mlDSA87Supported;
+}
+
+export function assertMLDSA87Supported(): void {
+  if (!isMLDSA87Supported()) {
+    throw new Error(
+      `ML-DSA-87 is not supported by this Node.js runtime (${process.version}). ML-DSA-87 keys and certificates need Node.js 24.7.0 or later. Upgrade Node.js and try again.`
+    );
+  }
+}
+
+/**
+ * Whether a PEM-encoded SPKI public key or PKCS #8 private key names id-ml-dsa-87.
+ * Reads only the algorithm identifier, so it also works on runtimes that cannot load the key.
+ */
+export function isMLDSA87KeyPEM(pem: string, role: 'public' | 'private'): boolean {
+  try {
+    const der = decodePEM(pem, [role === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY']);
+    const algorithm = sequence(sequence(decodeASN(der))[role === 'public' ? 0 : 1]!)[0];
+    return algorithm instanceof asn1js.ObjectIdentifier && algorithm.getValue() === mlDSA87OID;
+  } catch {
+    return false;
+  }
 }
 
 function validateNullParameters(algorithm: asn1X509.AlgorithmIdentifier): void {

@@ -9,16 +9,66 @@ import * as x509Generation from './x509Generation';
 export { CodeSigningCertificate } from './x509';
 export type { CertificateSigningRequest } from './x509';
 
-export type RSAKeyPair = { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject };
+/**
+ * Key algorithms that code signing certificates can use.
+ * - `rsa`: RSA, signing with RSASSA-PKCS1-v1_5 and SHA-256.
+ * - `ml-dsa-87`: ML-DSA-87 (FIPS 204), a post-quantum algorithm. Needs Node.js 24.7.0 or later.
+ */
+export type KeyAlgorithm = 'rsa' | 'ml-dsa-87';
+
+export type KeyPair = { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject };
+export type RSAKeyPair = KeyPair;
+
+/**
+ * Whether the current Node.js runtime supports ML-DSA-87 keys and certificates.
+ * @returns true on Node.js 24.7.0 and later
+ */
+export function isMLDSA87Supported(): boolean {
+  return asn1.isMLDSA87Supported();
+}
 
 function requireRSAKey(key: crypto.KeyObject, role: 'public' | 'private'): void {
   assert(key instanceof crypto.KeyObject && key.type === role, `Expected a ${role} key`);
   assert(key.asymmetricKeyType === 'rsa', 'Expected an RSA key');
 }
 
-function requireKeyPair(keyPair: RSAKeyPair): void {
+function requireMLDSA87Key(key: crypto.KeyObject, role: 'public' | 'private'): void {
+  assert(key instanceof crypto.KeyObject && key.type === role, `Expected a ${role} key`);
+  assert(key.asymmetricKeyType === 'ml-dsa-87', 'Expected an ML-DSA-87 key');
+}
+
+function requireKey(key: crypto.KeyObject, role: 'public' | 'private'): KeyAlgorithm {
+  assert(key instanceof crypto.KeyObject && key.type === role, `Expected a ${role} key`);
+  const algorithm = key.asymmetricKeyType;
+  assert(
+    algorithm === 'rsa' || algorithm === 'ml-dsa-87',
+    'Expected an RSA key or an ML-DSA-87 key'
+  );
+  return algorithm;
+}
+
+function requireKeyPair(keyPair: KeyPair): KeyAlgorithm {
+  const algorithm = requireKey(keyPair.publicKey, 'public');
+  assert(
+    requireKey(keyPair.privateKey, 'private') === algorithm,
+    'Expected a public key and a private key of the same algorithm'
+  );
+  return algorithm;
+}
+
+function requireRSAKeyPair(keyPair: KeyPair): void {
   requireRSAKey(keyPair.publicKey, 'public');
   requireRSAKey(keyPair.privateKey, 'private');
+}
+
+function createKeyFromPEM(pem: string, role: 'public' | 'private'): crypto.KeyObject {
+  const normalizedPEM = normalizeKeyPEM(pem);
+  // Older runtimes either fail on ML-DSA keys with an opaque OpenSSL error or load them as a key
+  // of unknown type. Name the real cause before either can happen.
+  if (asn1.isMLDSA87KeyPEM(normalizedPEM, role)) asn1.assertMLDSA87Supported();
+  return role === 'public'
+    ? crypto.createPublicKey(normalizedPEM)
+    : crypto.createPrivateKey(normalizedPEM);
 }
 
 function normalizeKeyPEM(pem: string): string {
@@ -43,25 +93,34 @@ export const expoProjectInformationOID =
   '1.2.840.113556.1.8000.2554.43437.254.128.102.157.7894389.20439.2.1';
 
 /**
- * Generate a public and private RSA key pair.
- * @returns RSA key pair
+ * Generate a public and private key pair.
+ * @param algorithm key algorithm. Defaults to RSA (2048-bit). `ml-dsa-87` needs Node.js 24.7.0 or later.
+ * @returns key pair
  */
-export function generateKeyPair(): RSAKeyPair {
+export function generateKeyPair(algorithm: KeyAlgorithm = 'rsa'): KeyPair {
+  if (algorithm === 'ml-dsa-87') {
+    asn1.assertMLDSA87Supported();
+    return crypto.generateKeyPairSync('ml-dsa-87');
+  }
+  assert(algorithm === 'rsa', 'Expected the key algorithm to be rsa or ml-dsa-87');
   return crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicExponent: 0x10001 });
 }
 
 /**
- * Convert a key RSA key pair generated using {@link generateKeyPair} to PEM strings.
- * @param keyPair RSA key pair
+ * Convert a key pair generated using {@link generateKeyPair} to PEM strings.
+ * RSA private keys are encoded as PKCS #1 and ML-DSA-87 private keys as PKCS #8.
+ * @param keyPair key pair
  * @returns PEM formatted key pair
  */
-export function convertKeyPairToPEM(keyPair: RSAKeyPair): {
+export function convertKeyPairToPEM(keyPair: KeyPair): {
   privateKeyPEM: string;
   publicKeyPEM: string;
 } {
-  requireKeyPair(keyPair);
+  const algorithm = requireKeyPair(keyPair);
   return {
-    privateKeyPEM: keyPair.privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
+    privateKeyPEM: keyPair.privateKey
+      .export({ type: algorithm === 'rsa' ? 'pkcs1' : 'pkcs8', format: 'pem' })
+      .toString(),
     publicKeyPEM: keyPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
   };
 }
@@ -78,9 +137,9 @@ export function convertCertificateToCertificatePEM(
 }
 
 /**
- * Convert a PEM-formatted RSA key pair to a key pair for use with this library.
+ * Convert a PEM-formatted RSA or ML-DSA-87 key pair to a key pair for use with this library.
  * @param keyPair PEM-formatted private key and public key
- * @returns RSA key pair
+ * @returns key pair
  */
 export function convertKeyPairPEMToKeyPair({
   privateKeyPEM,
@@ -88,7 +147,7 @@ export function convertKeyPairPEMToKeyPair({
 }: {
   privateKeyPEM: string;
   publicKeyPEM: string;
-}): RSAKeyPair {
+}): KeyPair {
   return {
     privateKey: convertPrivateKeyPEMToPrivateKey(privateKeyPEM),
     publicKey: convertPublicKeyPEMToPublicKey(publicKeyPEM),
@@ -96,28 +155,28 @@ export function convertKeyPairPEMToKeyPair({
 }
 
 /**
- * Convert a PEM-formatted RSA public key to a public key for use with this library.
+ * Convert a PEM-formatted RSA or ML-DSA-87 public key to a public key for use with this library.
  * @param publicKeyPEM PEM formatted public key
- * @returns RSA public key
+ * @returns public key
  */
 export function convertPublicKeyPEMToPublicKey(publicKeyPEM: string): crypto.KeyObject {
   const label = publicKeyPEM.match(/-----BEGIN ([^-]+)-----/)?.[1];
   assert(label === 'PUBLIC KEY' || label === 'RSA PUBLIC KEY', 'Expected a public key PEM');
-  const key = crypto.createPublicKey(normalizeKeyPEM(publicKeyPEM));
-  requireRSAKey(key, 'public');
+  const key = createKeyFromPEM(publicKeyPEM, 'public');
+  requireKey(key, 'public');
   return key;
 }
 
 /**
- * Convert a PEM-formatted RSA private key to a private key for use with this library.
+ * Convert a PEM-formatted RSA or ML-DSA-87 private key to a private key for use with this library.
  * @param privateKeyPEM PEM formatted private key
- * @returns RSA private key
+ * @returns private key
  */
 export function convertPrivateKeyPEMToPrivateKey(privateKeyPEM: string): crypto.KeyObject {
   const label = privateKeyPEM.match(/-----BEGIN ([^-]+)-----/)?.[1];
   assert(label === 'PRIVATE KEY' || label === 'RSA PRIVATE KEY', 'Expected a private key PEM');
-  const key = crypto.createPrivateKey(normalizeKeyPEM(privateKeyPEM));
-  requireRSAKey(key, 'private');
+  const key = createKeyFromPEM(privateKeyPEM, 'private');
+  requireKey(key, 'private');
   return key;
 }
 
@@ -153,8 +212,9 @@ export function convertCSRPEMToCSR(CSRPEM: string): x509.CertificateSigningReque
 type GenerateParameters = {
   /**
    * Public/private key pair generated via {@link generateKeyPair}.
+   * The certificate is signed with the algorithm of this key pair.
    */
-  keyPair: RSAKeyPair;
+  keyPair: KeyPair;
 
   /**
    * Certificate validity range start.
@@ -210,11 +270,11 @@ function arePublicKeysEqual(key1: crypto.KeyObject, key2: crypto.KeyObject): boo
 /**
  * Validate that a certificate and corresponding key pair can be used for expo-updates code signing.
  * @param certificate X.509 certificate
- * @param keyPair RSA key pair
+ * @param keyPair RSA or ML-DSA-87 key pair
  */
 export function validateSelfSignedCertificate(
   certificate: x509.CodeSigningCertificate,
-  keyPair: RSAKeyPair
+  keyPair: KeyPair
 ): void {
   if (!x509.isCertificateSelfIssued(certificate)) {
     throw new Error(
@@ -239,7 +299,7 @@ export function validateSelfSignedCertificate(
   }
 
   requireKeyPair(keyPair);
-  requireRSAKey(certificate.publicKey, 'public');
+  requireKey(certificate.publicKey, 'public');
   const certificatePublicKey = certificate.publicKey;
   if (!arePublicKeysEqual(certificatePublicKey, keyPair.publicKey)) {
     throw new Error('Certificate pubic key does not match key pair public key');
@@ -290,7 +350,38 @@ export function signBufferRSASHA256AndVerify(
 }
 
 /**
+ * Sign the provided buffer with an ML-DSA-87 private key and verify that the signature is valid
+ * for the ML-DSA-87 public key in the certificate.
+ *
+ * This is pure ML-DSA as specified in FIPS 204: the buffer itself is the message (it is not
+ * hashed first) and the context string is empty. Signing is hedged, so signing the same buffer
+ * twice gives two different signatures, both valid. Needs Node.js 24.7.0 or later.
+ *
+ * @param privateKey ML-DSA-87 private key
+ * @param certificate X.509 certificate with an ML-DSA-87 public key
+ * @param bufferToSign buffer to generate a signature for, and verify
+ * @returns base64-encoded ML-DSA-87 signature
+ */
+export function signBufferMLDSA87AndVerify(
+  privateKey: crypto.KeyObject,
+  certificate: x509.CodeSigningCertificate,
+  bufferToSign: Buffer
+): string {
+  requireMLDSA87Key(privateKey, 'private');
+  requireMLDSA87Key(certificate.publicKey, 'public');
+  const signature = crypto.sign(null, bufferToSign, privateKey);
+  const isValidSignature = crypto.verify(null, bufferToSign, certificate.publicKey, signature);
+
+  if (!isValidSignature) {
+    throw new Error('Signature generated with private key not valid for certificate');
+  }
+
+  return signature.toString('base64');
+}
+
+/**
  * Generate a self-signed CSR for a given key pair. Most commonly used with {@link generateDevelopmentCertificateFromCSR}.
+ * Development certificates support RSA only.
  * @param keyPair RSA key pair
  * @param commonName commonName attribute of the subject of the resulting certificate (human readable name of the certificate)
  * @returns CSR
@@ -299,7 +390,7 @@ export function generateCSR(
   keyPair: RSAKeyPair,
   commonName: string
 ): x509.CertificateSigningRequest {
-  requireKeyPair(keyPair);
+  requireRSAKeyPair(keyPair);
   return x509Generation.createCSR(keyPair, commonName);
 }
 

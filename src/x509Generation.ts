@@ -126,8 +126,10 @@ function certificateTime(date: Date): asn1X509.Time {
 
 export function createCertificate(parameters: CertificateParameters): x509.CodeSigningCertificate {
   assert(
-    parameters.publicKey.type === 'public' && parameters.publicKey.asymmetricKeyType === 'rsa',
-    'Expected RSA public key'
+    parameters.publicKey.type === 'public' &&
+      (parameters.publicKey.asymmetricKeyType === 'rsa' ||
+        parameters.publicKey.asymmetricKeyType === 'ml-dsa-87'),
+    'Expected RSA or ML-DSA-87 public key'
   );
   const serial = parameters.serialNumber ?? toPositiveHex(crypto.randomBytes(9).toString('hex'));
   const validity = new asn1X509.Validity();
@@ -138,7 +140,7 @@ export function createCertificate(parameters: CertificateParameters): x509.CodeS
     serialNumber: bytes.toArrayBuffer(
       asn1js.Integer.fromBigInt(BigInt(`0x${serial}`)).valueBlock.valueHexView
     ),
-    signature: asn1.rsaSHA256(),
+    signature: asn1.signatureAlgorithm(parameters.signingKey),
     subject:
       parameters.subject instanceof asn1X509.Name
         ? parameters.subject

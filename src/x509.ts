@@ -227,6 +227,12 @@ export function hasExtendedKeyUsage(certificate: CodeSigningCertificate, oid: st
   );
 }
 
+export function criticalExtensionOIDs(certificate: CodeSigningCertificate): string[] {
+  return (ownedCertificateData(certificate).parsed.tbsCertificate.extensions ?? [])
+    .filter((extension) => extension.critical)
+    .map((extension) => extension.extnID);
+}
+
 export function isCertificateSelfIssued(certificate: CodeSigningCertificate): boolean {
   const { parsed } = ownedCertificateData(certificate);
   return asn1

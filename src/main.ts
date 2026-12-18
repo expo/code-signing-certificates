@@ -272,6 +272,14 @@ function arePublicKeysEqual(key1: crypto.KeyObject, key2: crypto.KeyObject): boo
  * @param certificate X.509 certificate
  * @param keyPair RSA or ML-DSA-87 key pair
  */
+// Key usage, extended key usage, basic constraints and the Expo project information.
+const mldsa87ProcessedCriticalExtensionOIDs: ReadonlySet<string> = new Set([
+  asn1.keyUsageOID,
+  asn1.extendedKeyUsageOID,
+  '2.5.29.19',
+  expoProjectInformationOID,
+]);
+
 export function validateSelfSignedCertificate(
   certificate: x509.CodeSigningCertificate,
   keyPair: KeyPair
@@ -292,6 +300,19 @@ export function validateSelfSignedCertificate(
   }
   if (!x509.hasExtendedKeyUsage(certificate, asn1X509.id_kp_codeSigning)) {
     throw new Error('X509v3 Extended Key Usage: Code Signing not present');
+  }
+  if (certificate.publicKey.asymmetricKeyType === 'ml-dsa-87') {
+    // expo-updates checks an ML-DSA-87 certificate itself, and as RFC 5280 requires, it rejects a
+    // critical extension that it does not process. The same rule applies here, so that a
+    // certificate that apps would reject cannot be used to sign updates.
+    const unprocessedOIDs = x509
+      .criticalExtensionOIDs(certificate)
+      .filter((oid) => !mldsa87ProcessedCriticalExtensionOIDs.has(oid));
+    if (unprocessedOIDs.length > 0) {
+      throw new Error(
+        `Certificate has a critical extension that expo-updates does not process (${unprocessedOIDs.join(', ')}), so apps would reject it. Generate the certificate without that extension, or without marking it critical.`
+      );
+    }
   }
   const isValid = x509.verifyCertificateSelfSignature(certificate);
   if (!isValid) {

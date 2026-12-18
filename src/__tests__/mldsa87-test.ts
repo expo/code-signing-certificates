@@ -222,6 +222,50 @@ describeSupported('ML-DSA-87 certificates', () => {
     ).toThrow('not self-signed');
   });
 
+  it('rejects an ML-DSA-87 certificate with a critical extension that apps do not process', () => {
+    const keyPair = generateKeyPair('ml-dsa-87');
+    const name = [{ name: 'commonName', value: 'ML-DSA-87 test' }];
+    const base = {
+      publicKey: keyPair.publicKey,
+      signingKey: keyPair.privateKey,
+      subject: name,
+      issuer: name,
+      notBefore: new Date('2020-01-01Z'),
+      notAfter: new Date('2040-01-01Z'),
+    };
+    const usages = [
+      { name: 'keyUsage', critical: true, digitalSignature: true },
+      { name: 'extKeyUsage', critical: true, codeSigning: true },
+    ];
+    // An ASN.1 NULL as the value of an extension that nothing knows.
+    const unknownExtension = { id: '1.2.3.4', value: Uint8Array.from([0x05, 0x00]) };
+
+    expect(() =>
+      validateSelfSignedCertificate(
+        createCertificate({
+          ...base,
+          extensions: [...usages, { ...unknownExtension, critical: true }],
+        }),
+        keyPair
+      )
+    ).toThrow(
+      'Certificate has a critical extension that expo-updates does not process (1.2.3.4), so apps would reject it.'
+    );
+    expect(() =>
+      validateSelfSignedCertificate(
+        createCertificate({
+          ...base,
+          extensions: [
+            ...usages,
+            { ...unknownExtension, critical: false },
+            { name: 'basicConstraints', critical: true, cA: true },
+          ],
+        }),
+        keyPair
+      )
+    ).not.toThrow();
+  });
+
   it('rejects certificates that mix RSA and ML-DSA-87', () => {
     const keyPair = generateKeyPair('ml-dsa-87');
     const name = [{ name: 'commonName', value: 'Mixed' }];

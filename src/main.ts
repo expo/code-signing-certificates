@@ -349,8 +349,8 @@ export function generateDevelopmentCertificateFromCSR(
 
   // Preserve the existing local calendar arithmetic, including month overflow.
   const notBefore = new Date();
+  const notAfter = new Date(notBefore);
   notBefore.setDate(notBefore.getDate() - 1);
-  const notAfter = new Date();
   notAfter.setDate(notBefore.getDate() + 30);
 
   return x509Generation.createCertificate({

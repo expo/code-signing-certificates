@@ -470,6 +470,26 @@ describe('CSR proof of possession and issuer policy', () => {
     expect(() => issue(undefined, projectId, 'a'.repeat(length))).toThrow('Invalid scope key');
   });
 
+  it('uses one issuance instant even if the month changes while computing validity', () => {
+    jest.setSystemTime(new Date(2030, 5, 30, 23, 59, 59, 999));
+    const changeDay = jest.spyOn(Date.prototype, 'setDate').mockImplementationOnce(function (
+      this: Date,
+      day
+    ) {
+      jest.advanceTimersByTime(1);
+      // Only the first call is mocked. Delegate to the original calendar operation.
+      return this.setDate(day);
+    });
+    try {
+      expect(issue().validity).toEqual({
+        notBefore: new Date(2030, 5, 29, 23, 59, 59),
+        notAfter: new Date(2030, 6, 29, 23, 59, 59),
+      });
+    } finally {
+      changeDay.mockRestore();
+    }
+  });
+
   test.each([
     // Crosses spring daylight saving time when the suite runs in America/New_York.
     ['2030-03-10T12:34:56.789Z', '2030-03-09T12:34:56.000Z', '2030-04-08T12:34:56.000Z'],

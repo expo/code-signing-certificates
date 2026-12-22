@@ -133,6 +133,9 @@ describe('RSA keys and PEM boundaries', () => {
 
   it('converts a mismatched pair without prematurely validating it', () => {
     const result = convertKeyPairPEMToKeyPair({ privateKeyPEM: otherPrivateKeyPEM, publicKeyPEM });
+    const exported = convertKeyPairToPEM(result);
+    expect(createPublicKey(exported.publicKeyPEM).equals(keyPair.publicKey)).toBe(true);
+    expect(createPrivateKey(exported.privateKeyPEM).equals(otherKeyPair.privateKey)).toBe(true);
     expect(() => validateSelfSignedCertificate(certificateFixture(), result)).toThrow(
       'keyPair key mismatch'
     );
@@ -174,13 +177,16 @@ describe('self-signed certificate validation through signed PEM', () => {
   it('rejects a serialized invalid signature', () => {
     expect(() =>
       validateSelfSignedCertificate(certificateFixture('invalid-signature'), keyPair)
-    ).toThrow();
+    ).toThrow('Certificate signature not valid');
   });
 
   it('rejects a certificate for another key before checking the private/public pair', () => {
-    expect(() => validateSelfSignedCertificate(certificateFixture(), otherKeyPair)).toThrow(
-      'Certificate pubic key does not match key pair public key'
-    );
+    expect(() =>
+      validateSelfSignedCertificate(certificateFixture(), {
+        publicKey: otherKeyPair.publicKey,
+        privateKey: keyPair.privateKey,
+      })
+    ).toThrow('Certificate pubic key does not match key pair public key');
   });
 
   it('preserves original certificate DER and encoded dates', () => {
@@ -245,6 +251,7 @@ describe(signBufferRSASHA256AndVerify, () => {
 
   test.each([
     Buffer.alloc(0),
+    Buffer.from(Array.from({ length: 256 }, (_, byte) => byte)),
     Buffer.from([0, 255, 128, 0, 65]),
     Buffer.from('öäå 🌍 漢字 e\u0301', 'utf8'),
   ])('signs exact message bytes %p', (message) => {
@@ -261,7 +268,7 @@ describe(signBufferRSASHA256AndVerify, () => {
   it('rejects signing with a key that does not match the certificate', () => {
     expect(() =>
       signBufferRSASHA256AndVerify(otherKeyPair.privateKey, certificate, Buffer.from('hello'))
-    ).toThrow();
+    ).toThrow('Signature generated with private key not valid for certificate');
   });
 });
 
@@ -377,12 +384,12 @@ describe('CSR proof of possession and issuer policy', () => {
 
   it('rejects serialized tampering and a CSR signed by a different private key', () => {
     expect(verifyCSR(fixture('tampered-csr.pem'))).toBe(false);
-    expect(() => issue(fixture('tampered-csr.pem'))).toThrow();
+    expect(() => issue(fixture('tampered-csr.pem'))).toThrow('CSR not self-signed');
     const csr = generateCSR(
       { publicKey: keyPair.publicKey, privateKey: otherKeyPair.privateKey },
       'Wrong proof'
     );
-    expect(() => issue(convertCSRToCSRPEM(csr))).toThrow();
+    expect(() => issue(convertCSRToCSRPEM(csr))).toThrow('CSR not self-signed');
   });
 
   test.each(['historical', 'requested-extensions'])(
@@ -407,7 +414,14 @@ describe('CSR proof of possession and issuer policy', () => {
         '1.3.6.1.5.5.7.3.3',
       ]);
       expect(extension(certificate, '2.5.29.19')).toBeUndefined();
-      const expo = extension(certificate, expoProjectInformationOID)!;
+      const expectedOID = '1.2.840.113556.1.8000.2554.43437.254.128.102.157.7894389.20439.2.1';
+      expect(expoProjectInformationOID).toBe(expectedOID);
+      expect(Array.from(extensions(certificate), (ext) => ext.extnID).sort()).toEqual([
+        expectedOID,
+        '2.5.29.15',
+        '2.5.29.37',
+      ]);
+      const expo = extension(certificate, expectedOID)!;
       expect(expo.critical).toBe(false);
       expect(Buffer.from(expo.extnValue.buffer).toString()).toBe('testApp,testScopeKey');
     }
@@ -425,26 +439,25 @@ describe('CSR proof of possession and issuer policy', () => {
   });
 
   test.each([
+    // Crosses spring daylight saving time when the suite runs in America/New_York.
+    ['2030-03-10T12:34:56.789Z', '2030-03-09T12:34:56.000Z', '2030-04-08T12:34:56.000Z'],
     ['2030-06-15T12:34:56.789Z', '2030-06-14T12:34:56.000Z', '2030-07-14T12:34:56.000Z'],
     ['2030-03-01T12:34:56.789Z', '2030-02-28T12:34:56.000Z', '2030-04-27T12:34:56.000Z'],
     ['2030-01-01T12:34:56.789Z', '2029-12-31T12:34:56.000Z', '2030-03-02T12:34:56.000Z'],
     ['2030-03-31T12:34:56.789Z', '2030-03-30T12:34:56.000Z', '2030-04-29T12:34:56.000Z'],
-  ])(
-    'preserves existing calendar calculation at %s without mutating dates',
-    (now, before, after) => {
-      jest.setSystemTime(new Date(now.replace('Z', '')));
-      const certificate = issue();
-      expect(certificate.validity.notBefore.toISOString()).toBe(
-        new Date(before.replace('Z', '')).toISOString()
-      );
-      expect(certificate.validity.notAfter.toISOString()).toBe(
-        new Date(after.replace('Z', '')).toISOString()
-      );
-      expect(roundtripCertificate(certificate).validity.notBefore.toISOString()).toBe(
-        new Date(before.replace('Z', '')).toISOString()
-      );
-    }
-  );
+  ])('preserves local calendar calculation at %s', (now, before, after) => {
+    jest.setSystemTime(new Date(now.replace('Z', '')));
+    const certificate = issue();
+    expect(certificate.validity.notBefore.toISOString()).toBe(
+      new Date(before.replace('Z', '')).toISOString()
+    );
+    expect(certificate.validity.notAfter.toISOString()).toBe(
+      new Date(after.replace('Z', '')).toISOString()
+    );
+    expect(roundtripCertificate(certificate).validity.notBefore.toISOString()).toBe(
+      new Date(before.replace('Z', '')).toISOString()
+    );
+  });
 });
 
 describe('native public representation', () => {
@@ -533,4 +546,224 @@ it('rejects restricted RSA-PSS keys at PEM conversion boundaries', () => {
     expect(native.asymmetricKeyType).toBe('rsa-pss');
     expect(() => convert(pem)).toThrow('Expected an RSA key');
   }
+});
+
+describe('key layout compatibility', () => {
+  test.each([
+    ['PKCS#1 private', keyPair.privateKey, 'pkcs1', convertPrivateKeyPEMToPrivateKey],
+    ['PKCS#8 private', keyPair.privateKey, 'pkcs8', convertPrivateKeyPEMToPrivateKey],
+    ['PKCS#1 public', keyPair.publicKey, 'pkcs1', convertPublicKeyPEMToPublicKey],
+    ['SPKI public', keyPair.publicKey, 'spki', convertPublicKeyPEMToPublicKey],
+  ] as const)(
+    'recovers the original %s key from stored PEM layouts',
+    (_label, key, type, parse) => {
+      const pem = key.export({ type, format: 'pem' }).toString().trim();
+      const lines = pem.split('\n');
+      const alternate = key.type === 'public' ? otherKeyPair.publicKey : otherKeyPair.privateKey;
+      const second = alternate.export({ type, format: 'pem' }).toString();
+      const layouts = {
+        compact: lines.join(''),
+        nonbreaking: lines.join('\u00a0'),
+        formFeed: lines.join('\f'),
+        lineSeparator: lines.join('\u2028'),
+        headerJoined: pem.replace('\n', ''),
+        footerJoined: pem.replace('\n-----END', '-----END'),
+        quoted: '"' + pem + '"',
+        prefixed: 'KEY=' + pem,
+        adjacent: pem + second,
+        separate: pem + '\n' + second,
+      };
+      const failures = Object.entries(layouts)
+        .filter(([, input]) => {
+          try {
+            return !parse(input).equals(key);
+          } catch {
+            return true;
+          }
+        })
+        .map(([layout]) => layout);
+      expect(failures).toEqual([]);
+    }
+  );
+
+  it('preserves mixed key layouts through the pair converter', () => {
+    const pair = convertKeyPairPEMToKeyPair({
+      privateKeyPEM: privateKeyPEM.replace(/[\r\n]/g, ''),
+      publicKeyPEM: publicKeyPEM.replace(/\r?\n/g, '\u00a0'),
+    });
+    expect(pair.privateKey.equals(keyPair.privateKey)).toBe(true);
+    expect(pair.publicKey.equals(keyPair.publicKey)).toBe(true);
+  });
+
+  it('requires the first PEM block to have the requested role', () => {
+    expect(() =>
+      convertPublicKeyPEMToPublicKey(fixture('valid-certificate.pem') + publicKeyPEM)
+    ).toThrow('Expected a public key PEM');
+    expect(() => convertPrivateKeyPEMToPrivateKey(publicKeyPEM + privateKeyPEM)).toThrow(
+      'Expected a private key PEM'
+    );
+    const encrypted = keyPair.privateKey
+      .export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'fixture' })
+      .toString();
+    expect(() => convertPrivateKeyPEMToPrivateKey(encrypted)).toThrow('Expected a private key PEM');
+  });
+
+  test.each(['CERTIFICATE', 'X509 CERTIFICATE', 'TRUSTED CERTIFICATE'])(
+    'reads compact %s through the public converter',
+    (label) => {
+      const pem = fixture('valid-certificate.pem');
+      const input = pem.replaceAll('CERTIFICATE', label).replace(/[\r\n]/g, '');
+      expect(
+        der(convertCertificateToCertificatePEM(convertCertificatePEMToCertificate(input)))
+      ).toEqual(der(pem));
+    }
+  );
+  test.each(['', ' '])('reads a CSR joined with %p', (separator) => {
+    const pem = fixture('historical-csr.pem');
+    expect(der(convertCSRToCSRPEM(convertCSRPEMToCSR(pem.replace(/\r?\n/g, separator))))).toEqual(
+      der(pem)
+    );
+  });
+});
+
+describe('public generation and validation contract', () => {
+  const start = new Date('2030-01-01Z');
+  const end = new Date('2031-01-01Z');
+  const generate = (commonName: string, validityNotBefore = start, validityNotAfter = end) =>
+    generateSelfSignedCodeSigningCertificate({
+      keyPair,
+      commonName,
+      validityNotBefore,
+      validityNotAfter,
+    });
+  it('creates a usable self-signed certificate with exactly the code-signing profile', () => {
+    const cert = roundtripCertificate(generate('Expo test'));
+    const pem = convertCertificateToCertificatePEM(cert);
+    const native = new X509Certificate(pem);
+    expect(native.subject).toBe('CN=Expo test');
+    expect(native.issuer).toBe(native.subject);
+    expect(native.publicKey.equals(keyPair.publicKey)).toBe(true);
+    const { tbsCertificate: tbs, signatureAlgorithm } = AsnParser.parse(der(pem), Certificate);
+    expect(tbs.version).toBe(2);
+    const serial = Buffer.from(tbs.serialNumber);
+    expect(serial[0]! & 128).toBe(0);
+    expect(serial.some((byte) => byte !== 0)).toBe(true);
+    expect(tbs.signature).toEqual(signatureAlgorithm);
+    expect(signatureAlgorithm.algorithm).toBe('1.2.840.113549.1.1.11');
+    // The schema maps an explicit NULL to JS null. Check its presence on the wire.
+    const outer = fromBER(der(pem)).result as Sequence;
+    const algorithm = outer.valueBlock.value[1] as Sequence;
+    expect(Buffer.from(algorithm.valueBlock.value[1]!.valueBeforeDecodeView)).toEqual(
+      Buffer.from([5, 0])
+    );
+    expect(tbs.extensions).toHaveLength(2);
+    const ku = extension(cert, '2.5.29.15')!;
+    const eku = extension(cert, '2.5.29.37')!;
+    expect(ku.critical).toBe(true);
+    expect(eku.critical).toBe(true);
+    expect(AsnParser.parse(ku.extnValue, KeyUsage).toNumber()).toBe(KeyUsageFlags.digitalSignature);
+    expect(Array.from(AsnParser.parse(eku.extnValue, ExtendedKeyUsage))).toEqual([
+      '1.3.6.1.5.5.7.3.3',
+    ]);
+    validateSelfSignedCertificate(cert, keyPair);
+    const message = Buffer.from('XXhelloYY').subarray(2, 7);
+    const signature = signBufferRSASHA256AndVerify(keyPair.privateKey, cert, message);
+    expect(
+      verify('sha256', Buffer.from('hello'), native.publicKey, Buffer.from(signature, 'base64'))
+    ).toBe(true);
+  });
+
+  test.each([
+    [start, start],
+    [end, start],
+    [new Date(NaN), end],
+    [start, new Date(NaN)],
+  ])('rejects invalid interval %p to %p', (before, after) => {
+    expect(() => generate('Dates', before, after)).toThrow(
+      'validityNotAfter must be later than validityNotBefore'
+    );
+  });
+  it('characterizes ordered instants that encode to the same second', () => {
+    const cert = generate('Short', new Date(+start + 100), new Date(+start + 900));
+    expect(cert.validity).toEqual({ notBefore: start, notAfter: start });
+  });
+  test.each([+start - 1, +end + 1])(
+    'rejects a time one millisecond outside the interval (%p)',
+    (now) => {
+      jest.setSystemTime(now);
+      expect(() => validateSelfSignedCertificate(generate('Dates'), keyPair)).toThrow(
+        'Certificate validity expired'
+      );
+    }
+  );
+  test.each([
+    ['Expo test', 19],
+    ['Montréal', 12],
+    ['東京', 12],
+    ['🚀', 12],
+    ['@expo/app_name', 12],
+  ] as const)(
+    'encodes the exact CSR common name %s with the intended ASN.1 string type',
+    (name, tag) => {
+      const pem = convertCSRToCSRPEM(generateCSR(keyPair, name));
+      expect(verifyCSR(pem)).toBe(true);
+      const outer = fromBER(der(pem)).result as Sequence;
+      const info = outer.valueBlock.value[0] as Sequence;
+      const subject = info.valueBlock.value[1] as Sequence;
+      const rdn = subject.valueBlock.value[0] as Sequence;
+      const attribute = rdn.valueBlock.value[0] as Sequence;
+      const value = attribute.valueBlock.value[1]!;
+      // Each example fits the short-form DER length.
+      const bytes = Buffer.from(name, 'utf8');
+      expect(Buffer.from(value.valueBeforeDecodeView)).toEqual(
+        Buffer.concat([Buffer.from([tag, bytes.length]), bytes])
+      );
+    }
+  );
+
+  it('preserves a Unicode subject in a self-signed certificate', () => {
+    const name = '東京 🚀';
+    expect(new X509Certificate(convertCertificateToCertificatePEM(generate(name))).subject).toBe(
+      'CN=' + name
+    );
+  });
+  it('preserves a Unicode common name through CSR generation and issuance', () => {
+    const name = '東京 🚀';
+    const pem = convertCSRToCSRPEM(generateCSR(keyPair, name));
+    expect(verifyCSR(pem)).toBe(true);
+    expect(new X509Certificate(convertCertificateToCertificatePEM(issue(pem))).subject).toBe(
+      'CN=' + name
+    );
+  });
+  it('preserves existing Latin-1 project bytes exactly', () => {
+    const cert = issue(undefined, 'testApp', '@test/café');
+    expect(Buffer.from(extension(cert, expoProjectInformationOID)!.extnValue.buffer)).toEqual(
+      Buffer.from('testApp,@test/café', 'latin1')
+    );
+  });
+  test.each([
+    ['東京', '@test/app'],
+    ['testApp', '@test/東京'],
+  ])('rejects unrepresentable project data (%s, %s)', (app, scope) => {
+    expect(() => issue(undefined, app, scope)).toThrow(
+      /latin.?1|encoding|character|scope|project|app.?id/i
+    );
+  });
+  it('rejects wrong issuer roles and non-RSA signing keys', () => {
+    const ec = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const csr = generateCSR(keyPair, 'Requester');
+    const cert = certificateFixture();
+    expect(() => validateSelfSignedCertificate(cert, ec)).toThrow('Expected an RSA key');
+    expect(() => signBufferRSASHA256AndVerify(ec.privateKey, cert, Buffer.alloc(0))).toThrow(
+      'Expected an RSA key'
+    );
+    for (const [key, reason] of [
+      [ec.privateKey, 'Expected an RSA key'],
+      [keyPair.publicKey, 'Expected a private key'],
+    ] as const) {
+      expect(() => generateDevelopmentCertificateFromCSR(key, cert, csr, 'app', 'scope')).toThrow(
+        reason
+      );
+    }
+  });
 });

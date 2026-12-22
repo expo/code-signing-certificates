@@ -13,6 +13,21 @@ const privateKey = crypto.createPrivateKey(
 );
 const keyPair = { privateKey, publicKey: crypto.createPublicKey(privateKey) };
 
+function signedWithDate(original: string, invalid: string): Buffer {
+  const der = new crypto.X509Certificate(
+    readFileSync(path.join(__dirname, 'fixtures/valid-certificate.pem'))
+  ).raw;
+  const offset = der.indexOf(original);
+  expect(offset).toBeGreaterThan(0);
+  der.write(invalid, offset, 'ascii');
+  const tbs = (fromBER(der).result as Sequence).valueBlock.value[0]!;
+  const signature = crypto.sign('sha256', tbs.valueBeforeDecodeView, privateKey);
+  signature.copy(der, der.length - signature.length);
+  const native = new crypto.X509Certificate(der);
+  expect(native.verify(keyPair.publicKey)).toBe(true);
+  return der;
+}
+
 describe('runtime date compatibility boundaries', () => {
   test.each([
     ['notBefore', '200101000000Z', '201301000000Z'],
@@ -22,21 +37,7 @@ describe('runtime date compatibility boundaries', () => {
   ])(
     'rejects a correctly signed malformed %s (%s → %s) at construction',
     (_field, original, malformed) => {
-      const der = new crypto.X509Certificate(
-        readFileSync(path.join(__dirname, 'fixtures/valid-certificate.pem'))
-      ).raw;
-      const offset = der.indexOf(original!);
-      expect(offset).toBeGreaterThan(-1);
-      Buffer.from(malformed!).copy(der, offset);
-      const tree = fromBER(der).result as Sequence;
-      const signature = crypto.sign(
-        'sha256',
-        tree.valueBlock.value[0]!.valueBeforeDecodeView,
-        privateKey
-      );
-      signature.copy(der, der.length - signature.length);
-      // Verify the exact mutated TBS independently: rejection must not depend on a bad signature.
-      expect(new crypto.X509Certificate(der).verify(keyPair.publicKey)).toBe(true);
+      const der = signedWithDate(original!, malformed!);
       expect(() => new api.CodeSigningCertificate(der)).toThrow('Invalid certificate date');
     }
   );
@@ -76,3 +77,54 @@ describe('runtime date compatibility boundaries', () => {
     );
   });
 });
+
+// Older Node versions lack these getters. Restore their exact descriptors after each simulation.
+function withDateGetter(
+  property: 'validFromDate' | 'validToDate',
+  value: Date | undefined,
+  check: () => void
+): void {
+  const prototype = crypto.X509Certificate.prototype;
+  const original = Object.getOwnPropertyDescriptor(prototype, property);
+  Object.defineProperty(prototype, property, { configurable: true, get: () => value });
+  try {
+    check();
+  } finally {
+    if (original) Object.defineProperty(prototype, property, original);
+    else Reflect.deleteProperty(prototype, property);
+  }
+}
+
+test.each([
+  ['validFromDate', '200101000000Z', '201301000000Z'],
+  ['validToDate', '400101000000Z', '401301000000Z'],
+] as const)(
+  'rejects invalid time text even when %s returns a finite date',
+  (getter, original, invalid) => {
+    const der = signedWithDate(original, invalid);
+    const native = new crypto.X509Certificate(der);
+    expect(Date.parse(getter === 'validFromDate' ? native.validFrom : native.validTo)).toBeNaN();
+    withDateGetter(getter, new Date('2030-01-01Z'), () => {
+      expect(() => new api.CodeSigningCertificate(der)).toThrow('Invalid certificate date');
+    });
+  }
+);
+
+test.each(['0027-01-09', '1949-12-31', '2000-02-29', '2050-01-01', '9999-12-31'])(
+  'legacy date getters preserve %s',
+  (day) => {
+    const start = new Date(day + 'T01:02:03Z');
+    const end = new Date(day + 'T23:59:59Z');
+    withDateGetter('validFromDate', undefined, () =>
+      withDateGetter('validToDate', undefined, () => {
+        const certificate = api.generateSelfSignedCodeSigningCertificate({
+          keyPair,
+          commonName: 'Legacy',
+          validityNotBefore: start,
+          validityNotAfter: end,
+        });
+        expect(certificate.validity).toEqual({ notBefore: start, notAfter: end });
+      })
+    );
+  }
+);

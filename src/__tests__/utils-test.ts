@@ -11,3 +11,10 @@ describe(toPositiveHex, () => {
     expect(toPositiveHex(input)).toEqual(output);
   });
 });
+
+it('clears only the sign bit for every possible first byte', () => {
+  for (let byte = 0; byte < 256; byte++) {
+    const hex = byte.toString(16).padStart(2, '0');
+    expect(toPositiveHex(hex + 'a5ff')).toBe((byte & 127).toString(16).padStart(2, '0') + 'a5ff');
+  }
+});

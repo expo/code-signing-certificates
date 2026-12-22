@@ -41,7 +41,7 @@ describe('strict certificate and CSR parser boundaries', () => {
     value.tbsCertificate.extensions!.push(
       value.tbsCertificate.extensions!.find((ext) => ext.extnID === oid)!
     );
-    expect(() => parseCertificate(value)).toThrow();
+    expect(() => parseCertificate(value)).toThrow('Duplicate certificate extension');
   });
 
   test.each(['2.5.29.15', '2.5.29.37'])('rejects malformed usage extension %s', (oid) => {
@@ -68,16 +68,16 @@ describe('strict certificate and CSR parser boundaries', () => {
   it('rejects inner/outer certificate signature algorithm disagreement', () => {
     const value = certificate();
     value.signatureAlgorithm.algorithm = '1.2.840.113549.1.1.12';
-    expect(() => parseCertificate(value)).toThrow();
+    expect(() => parseCertificate(value)).toThrow('Certificate signature algorithms do not match');
   });
 
   it('rejects unsupported CSR signature algorithms and inappropriate parameters', () => {
     const unknown = csr();
     unknown.signatureAlgorithm.algorithm = '1.2.3.4.5';
-    expect(() => parseCSR(unknown)).toThrow();
+    expect(() => parseCSR(unknown)).toThrow('Unsupported RSA signature algorithm');
     const parameters = csr();
     parameters.signatureAlgorithm.parameters = new Uint8Array([0x04, 0x01, 0x00]).buffer;
-    expect(() => parseCSR(parameters)).toThrow();
+    expect(() => parseCSR(parameters)).toThrow('Invalid RSA algorithm parameters');
   });
 
   test.each([
@@ -86,6 +86,51 @@ describe('strict certificate and CSR parser boundaries', () => {
   ] as const)('rejects nonzero signature BIT STRING unused bits', (bytes, label, parse) => {
     const value = fromBER(bytes).result as Sequence;
     (value.valueBlock.value[2] as BitString).valueBlock.unusedBits = 1;
-    expect(() => parse(pem(value.toBER(false), label))).toThrow();
+    expect(() => parse(pem(value.toBER(false), label))).toThrow(
+      'Invalid RSA key or signature BIT STRING'
+    );
+  });
+});
+
+describe('signed object structure', () => {
+  it('requires a sequence containing exactly three fields', () => {
+    expect(() => convertCSRPEMToCSR(pem(Buffer.from([5, 0]), 'CERTIFICATE REQUEST'))).toThrow(
+      'Expected ASN.1 SEQUENCE'
+    );
+    expect(() => convertCSRPEMToCSR(pem(Buffer.from([48, 0]), 'CERTIFICATE REQUEST'))).toThrow(
+      'Invalid signed ASN.1 object'
+    );
+  });
+  it('requires a two-field public key structure', () => {
+    const outer = fromBER(csrDER).result as Sequence;
+    const info = outer.valueBlock.value[0] as Sequence;
+    const key = info.valueBlock.value[2] as Sequence;
+    key.valueBlock.value.pop();
+    expect(() => convertCSRPEMToCSR(pem(outer.toBER(false), 'CERTIFICATE REQUEST'))).toThrow(
+      'Invalid SubjectPublicKeyInfo'
+    );
+  });
+  it('rejects unsupported request versions', () => {
+    const request = csr();
+    request.certificationRequestInfo.version = 1;
+    expect(() => parseCSR(request)).toThrow('Unsupported CSR version');
+  });
+  test.each(['1.2.840.10045.2.1', '1.2.840.113549.1.1.10'])(
+    'requires RSA SPKI for %s',
+    (algorithm) => {
+      const request = csr();
+      request.certificationRequestInfo.subjectPKInfo.algorithm.algorithm = algorithm;
+      expect(() => parseCSR(request)).toThrow('Expected RSA public key');
+      const cert = certificate();
+      cert.tbsCertificate.subjectPublicKeyInfo.algorithm.algorithm = algorithm;
+      expect(() => parseCertificate(cert)).toThrow('Expected RSA public key');
+    }
+  );
+  it('rejects an outer length that native X509 normalizes', () => {
+    expect(certificateDER[1]).toBe(0x82);
+    const noncanonical = Buffer.concat([Buffer.from([0x30, 0x83, 0]), certificateDER.subarray(2)]);
+    expect(() => convertCertificatePEMToCertificate(pem(noncanonical, 'CERTIFICATE'))).toThrow(
+      'Certificate encoding does not match native representation'
+    );
   });
 });

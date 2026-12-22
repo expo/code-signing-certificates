@@ -1,0 +1,333 @@
+// Run with node --test scripts/packed-test.mjs after yarn install.
+// Requires npm registry access or a warm cache, Yarn Classic, tar and openssl.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { X509Certificate, verify } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const scratch = path.join(root, '.scratch');
+mkdirSync(scratch, { recursive: true });
+const work = mkdtempSync(path.join(scratch, 'pack-test-'));
+const staging = path.join(work, 'staging');
+const name = '@expo/code-signing-certificates';
+const read = (file) => readFileSync(file, 'utf8');
+const fixture = (file) => read(path.join(root, 'src/__tests__/fixtures', file));
+const run = (cwd, command, args) =>
+  execFileSync(command, args, { cwd, encoding: 'utf8', stdio: 'pipe' });
+let tarball;
+
+after(() => rmSync(work, { recursive: true, force: true }));
+before(() => {
+  // Pack from a clean staging directory without touching the developer's build or keys.
+  mkdirSync(staging);
+  for (const item of [
+    'package.json',
+    'README.md',
+    'LICENSE',
+    '.npmignore',
+    'src',
+    'scripts',
+    'tsconfig.json',
+    'tsconfig.build.json',
+  ]) {
+    cpSync(path.join(root, item), path.join(staging, item), { recursive: true });
+  }
+  writeFileSync(path.join(staging, 'unrelated.txt'), 'must stay local');
+  run(root, 'yarn', ['tsc', '--outDir', path.join(staging, 'build')]);
+  const [packed] = JSON.parse(
+    run(staging, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work])
+  );
+  tarball = path.join(work, packed.filename);
+});
+
+function checkContents(archive) {
+  const files = run(work, 'tar', ['-tzf', archive])
+    .trim()
+    .split('\n')
+    .map((entry) => entry.replace(/^package\/?/, ''))
+    .filter(Boolean);
+  for (const file of ['README.md', 'LICENSE', 'package.json', 'build/main.js', 'build/main.d.ts'])
+    assert.ok(files.includes(file), file);
+  assert.deepEqual(
+    files.filter(
+      (file) =>
+        !/^(?:README\.md|LICENSE|package\.json|build\/?|build\/[^/]+\.(?:js|js\.map|d\.ts))$/.test(
+          file
+        )
+    ),
+    []
+  );
+}
+
+test('npm pack includes only production artifacts', () => checkContents(tarball));
+test('Yarn Classic pack includes only production artifacts', () => {
+  const archive = path.join(work, 'yarn.tgz');
+  run(staging, 'yarn', ['pack', '--filename', archive]);
+  checkContents(archive);
+});
+
+function install(label, extra = []) {
+  const dir = path.join(work, label);
+  mkdirSync(dir);
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: label, private: true }));
+  run(dir, 'npm', ['install', '--ignore-scripts', '--no-fund', '--no-audit', ...extra, tarball]);
+  const requireFromConsumer = createRequire(path.join(dir, 'package.json'));
+  assert.equal(
+    requireFromConsumer.resolve(name),
+    path.join(dir, 'node_modules', name, 'build/main.js')
+  );
+  const lock = JSON.parse(read(path.join(dir, 'package-lock.json')));
+  assert.ok(!Object.keys(lock.packages).some((key) => key.endsWith('/node-forge')));
+  // The checkout is an ancestor of this directory. Fail if a runtime dependency leaks in.
+  const entry = requireFromConsumer.resolve(name);
+  const runtime = createRequire(entry);
+  const manifest = JSON.parse(read(path.join(dir, 'node_modules', name, 'package.json')));
+  for (const dep of Object.keys(manifest.dependencies ?? {})) {
+    const resolved = runtime.resolve(dep === '@peculiar/utils' ? dep + '/bytes' : dep);
+    assert.ok(resolved.startsWith(dir + path.sep), resolved);
+  }
+  if (label === 'mixed') {
+    const schemas = Object.entries(lock.packages).filter(([key]) =>
+      key.endsWith('/@peculiar/asn1-schema')
+    );
+    assert.equal(lock.packages['node_modules/@peculiar/asn1-schema'].version, '2.10.0');
+    process.stdout.write(
+      JSON.stringify({
+        node: process.version,
+        npm: run(dir, 'npm', ['--version']).trim(),
+        schemas: schemas.map(([key, value]) => [key, value.version]),
+      }) + '\n'
+    );
+  }
+  const esm = path.join(dir, 'consumer.mjs');
+  writeFileSync(esm, "export * from '@expo/code-signing-certificates';");
+  return { dir, api: requireFromConsumer(name), esm: pathToFileURL(esm).href };
+}
+
+const der = (pem) => Buffer.from(pem.replace(/-----[^\n]+-----|\s/g, ''), 'base64');
+const workflows = {
+  'historical certificate import and signing'(api) {
+    const original = fixture('valid-certificate.pem');
+    const cert = api.convertCertificatePEMToCertificate(original);
+    assert.deepEqual(der(api.convertCertificateToCertificatePEM(cert)), der(original));
+    const key = api.convertPrivateKeyPEMToPrivateKey(fixture('test-private-key.pem'));
+    const message = Buffer.from('test manifest');
+    const signature = api.signBufferRSASHA256AndVerify(key, cert, message);
+    assert.ok(
+      verify(
+        'sha256',
+        message,
+        new X509Certificate(original).publicKey,
+        Buffer.from(signature, 'base64')
+      )
+    );
+  },
+  'historical CSR import'(api) {
+    const original = fixture('historical-csr.pem');
+    assert.deepEqual(der(api.convertCSRToCSRPEM(api.convertCSRPEMToCSR(original))), der(original));
+  },
+  'certificate generation and validation'(api) {
+    const keys = api.generateKeyPair();
+    const issuer = api.generateSelfSignedCodeSigningCertificate({
+      keyPair: keys,
+      commonName: 'Issuer',
+      validityNotBefore: new Date('2020-01-01Z'),
+      validityNotAfter: new Date('2100-01-01Z'),
+    });
+    const pem = api.convertCertificateToCertificatePEM(issuer);
+    assert.ok(new X509Certificate(pem).verify(keys.publicKey));
+    api.validateSelfSignedCertificate(api.convertCertificatePEMToCertificate(pem), keys);
+  },
+  'fresh CSR and issuance'(api) {
+    const keys = api.generateKeyPair();
+    const request = api.convertCSRToCSRPEM(api.generateCSR(keys, 'Requester'));
+    const issuer = api.convertCertificatePEMToCertificate(fixture('valid-certificate.pem'));
+    const key = api.convertPrivateKeyPEMToPrivateKey(fixture('test-private-key.pem'));
+    const issued = api.generateDevelopmentCertificateFromCSR(
+      key,
+      issuer,
+      api.convertCSRPEMToCSR(request),
+      'app',
+      'scope'
+    );
+    const native = new X509Certificate(api.convertCertificateToCertificatePEM(issued));
+    assert.ok(native.verify(issuer.publicKey));
+    assert.ok(native.publicKey.equals(keys.publicKey));
+    assert.equal(native.subject, 'CN=Requester');
+  },
+};
+
+for (const [label, options] of [
+  ['clean', []],
+  ['nested', ['--install-strategy=nested']],
+  ['mixed', ['@peculiar/asn1-schema@2.10.0']],
+]) {
+  let consumer;
+  for (const format of ['CommonJS', 'ESM']) {
+    for (const [operation, exercise] of Object.entries(workflows)) {
+      test([label, format, operation].join(' / '), async () => {
+        consumer ??= install(label, options);
+        const api = format === 'CommonJS' ? consumer.api : await import(consumer.esm);
+        exercise(api);
+      });
+    }
+  }
+}
+
+test('openssl verifies the packed CSR and issued leaf with the example CA chain', () => {
+  const { dir, api } = install('interop');
+  const csr = api.convertCSRToCSRPEM(api.generateCSR(api.generateKeyPair(), 'External verifier'));
+  writeFileSync(path.join(dir, 'request.pem'), csr);
+  const result = spawnSync('openssl', ['req', '-in', 'request.pem', '-verify', '-noout'], {
+    cwd: dir,
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout + result.stderr, /verify OK|verify success|signature verify ok/i);
+  mkdirSync(path.join(dir, 'keys'));
+  const tsx = path.join(root, 'node_modules/.bin/tsx');
+  run(dir, tsx, [path.join(root, 'scripts/generateExampleCertificates.ts')]);
+  const intermediate = api.convertCertificatePEMToCertificate(
+    read(path.join(dir, 'keys/expo-go-certificate.pem'))
+  );
+  const key = api.convertPrivateKeyPEMToPrivateKey(
+    read(path.join(dir, 'keys/expo-go-private-key.pem'))
+  );
+  const issued = api.generateDevelopmentCertificateFromCSR(
+    key,
+    intermediate,
+    api.convertCSRPEMToCSR(csr),
+    'app',
+    'scope'
+  );
+  writeFileSync(path.join(dir, 'leaf.pem'), api.convertCertificateToCertificatePEM(issued));
+  const args = [
+    'verify',
+    '-attime',
+    String(Math.floor(intermediate.validity.notBefore.getTime() / 1000) + 60),
+    '-CAfile',
+    'keys/expo-root-certificate.pem',
+  ];
+  for (const leaf of ['keys/development-certificate.pem', 'leaf.pem']) {
+    assert.match(
+      run(dir, 'openssl', [...args, '-untrusted', 'keys/expo-go-certificate.pem', leaf]),
+      /: OK/
+    );
+  }
+  const missing = spawnSync('openssl', [...args, 'leaf.pem'], { cwd: dir, encoding: 'utf8' });
+  assert.match(
+    missing.stdout + missing.stderr,
+    /unable to get local issuer certificate|unable to verify the first certificate/i
+  );
+});
+
+test('the manifest scripts reproduce and verify the historical signature', () => {
+  const tsx = path.join(root, 'node_modules/.bin/tsx');
+  const check = path.join(root, 'scripts/sanityCheckSignature.ts');
+  const signature = run(work, tsx, [path.join(root, 'scripts/signManifestForTesting.ts')]).trim();
+  assert.ok(signature.length > 0 && read(check).includes(signature));
+  assert.match(run(work, tsx, [check]), /Signature valid!/);
+});
+
+const typescriptConsumer = `
+  import * as a from '@expo/code-signing-certificates';
+  import * as b from './second/index';
+  const pair = b.generateKeyPair();
+  const csr = b.generateCSR(pair, 'Typed');
+  const cert = b.generateSelfSignedCodeSigningCertificate({
+    keyPair: pair,
+    commonName: 'Typed',
+    validityNotBefore: new Date(0),
+    validityNotAfter: new Date(),
+  });
+  a.convertCSRToCSRPEM(csr);
+  a.convertCertificateToCertificatePEM(cert);
+`;
+
+function compile(dir, source) {
+  writeFileSync(path.join(dir, 'consumer.ts'), source);
+  const result = spawnSync(
+    path.join(root, 'node_modules/.bin/tsc'),
+    [
+      '--ignoreConfig',
+      '--noEmit',
+      '--target',
+      'es2022',
+      '--module',
+      'nodenext',
+      '--types',
+      'node',
+      'consumer.ts',
+    ],
+    { cwd: dir, encoding: 'utf8' }
+  );
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}
+
+test('a TypeScript consumer can use the emitted declarations', () => {
+  compile(install('single-types').dir, typescriptConsumer.replace('./second/index', name));
+});
+
+test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
+  const { dir } = install('types');
+  const installed = path.join(dir, 'node_modules', name);
+  const second = path.join(dir, 'second', 'node_modules', name);
+  cpSync(installed, second, { recursive: true });
+  // Give identical declarations a distinct package identity so TypeScript cannot unify them.
+  const manifest = JSON.parse(read(path.join(second, 'package.json')));
+  manifest.version = '0.1.0-test.999';
+  writeFileSync(path.join(second, 'package.json'), JSON.stringify(manifest));
+  writeFileSync(path.join(dir, 'second/index.ts'), `export * from '${name}';`);
+  compile(dir, typescriptConsumer);
+});
+
+test('example fixtures distinguish a valid chain from each named failure', () => {
+  const dir = path.join(work, 'generated-test-data');
+  mkdirSync(path.join(dir, 'privatekeys'), { recursive: true });
+  run(work, path.join(root, 'node_modules/.bin/tsx'), [
+    path.join(root, 'scripts/generateCertificatesForTests.ts'),
+  ]);
+  const libreSSL = run(dir, 'openssl', ['version']).startsWith('LibreSSL');
+  const check = (prefix, leaf = prefix + 'Leaf.pem') => {
+    const result = spawnSync(
+      'openssl',
+      [
+        'verify',
+        ...(libreSSL ? ['-x509_strict'] : []),
+        '-CAfile',
+        prefix + 'Root.pem',
+        '-untrusted',
+        prefix + 'Intermediate.pem',
+        leaf,
+      ],
+      { cwd: dir, encoding: 'utf8' }
+    );
+    assert.ifError(result.error);
+    // Some LibreSSL versions also print OK after a validation diagnostic.
+    return result.stdout + result.stderr;
+  };
+  assert.match(check('chain'), /^chainLeaf\.pem: OK\s*$/);
+  assert.match(check('chain', 'invalidSignatureChainLeaf.pem'), /certificate signature failure/i);
+  assert.match(check('chainNotCA'), /invalid CA certificate/i);
+  // LibreSSL 3.3.6 does not enforce the trust anchor's path length even in strict mode.
+  // Check the constraint and the presence of an intermediate directly on both platforms.
+  const rootProfile = run(dir, 'openssl', [
+    'x509',
+    '-in',
+    'chainPathLenViolationRoot.pem',
+    '-noout',
+    '-text',
+  ]);
+  assert.match(rootProfile, /CA:TRUE, pathlen:0/);
+  const cert = (part) =>
+    new X509Certificate(read(path.join(dir, 'chainPathLenViolation' + part + '.pem')));
+  const intermediate = cert('Intermediate');
+  assert.ok(intermediate.ca && intermediate.verify(cert('Root').publicKey));
+  assert.ok(cert('Leaf').verify(intermediate.publicKey));
+  if (!libreSSL) assert.match(check('chainPathLenViolation'), /path length constraint exceeded/i);
+});

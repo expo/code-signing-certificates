@@ -676,6 +676,29 @@ describe('key layout compatibility', () => {
     expect(() => convertPrivateKeyPEMToPrivateKey(encrypted)).toThrow('Expected a private key PEM');
   });
 
+  it('rejects a passphrase-protected PKCS#1 private key', () => {
+    const encrypted = keyPair.privateKey
+      .export({ type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'fixture' })
+      .toString();
+    expect(encrypted).toMatch(/^-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n/);
+    expect(() => convertPrivateKeyPEMToPrivateKey(encrypted)).toThrow(
+      'Expected RSA PRIVATE KEY PEM'
+    );
+  });
+
+  // Imports require padded Base64. Removing any padding character must fail.
+  test.each([
+    ['a PKCS#1 private key', privateKeyPEM, '==', convertPrivateKeyPEMToPrivateKey],
+    ['a certificate', fixture('valid-certificate.pem'), '=', convertCertificatePEMToCertificate],
+  ] as const)('rejects %s with missing Base64 padding', (_case, pem, padding, parse) => {
+    const body = new RegExp(`${padding}(?=\\s*-----END)`);
+    expect(pem).toMatch(body);
+    expect(() => parse(pem)).not.toThrow();
+    for (let kept = 0; kept < padding.length; kept++) {
+      expect(() => parse(pem.replace(body, '='.repeat(kept)))).toThrow();
+    }
+  });
+
   test.each(['CERTIFICATE', 'X509 CERTIFICATE', 'TRUSTED CERTIFICATE'])(
     'reads compact %s through the public converter',
     (label) => {

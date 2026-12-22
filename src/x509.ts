@@ -180,28 +180,31 @@ export function csrToPEM(request: CertificateSigningRequest): string {
 }
 
 function verifyCSR({ parsed, publicKey }: CSRData): boolean {
-  const parameters = asn1.signatureParameters(parsed.signatureAlgorithm);
-  let key = publicKey;
-  if (parameters.padding === crypto.constants.RSA_PKCS1_PSS_PADDING) {
-    // Node has no independent MGF hash option. A validated RSA-PSS SPKI lets
-    // OpenSSL apply the CSR's hash/MGF/salt constraints to the same RSA key.
-    const constrained = new asn1X509.SubjectPublicKeyInfo({
-      algorithm: parsed.signatureAlgorithm,
-      subjectPublicKey: parsed.certificationRequestInfo.subjectPKInfo.subjectPublicKey,
-    });
-    key = crypto.createPublicKey({ key: asn1.encodeASN(constrained), format: 'der', type: 'spki' });
-  }
+  const { hash, padding, saltLength } = asn1.signatureParameters(parsed.signatureAlgorithm);
   assert(parsed.certificationRequestInfoRaw, 'CSR signed content missing');
-  return crypto.verify(
-    parameters.hash,
-    Buffer.from(parsed.certificationRequestInfoRaw),
-    {
-      key,
-      padding: parameters.padding,
-      ...(parameters.saltLength !== undefined ? { saltLength: parameters.saltLength } : {}),
-    },
-    Buffer.from(parsed.signature)
-  );
+  const signed = Buffer.from(parsed.certificationRequestInfoRaw);
+  const signature = Buffer.from(parsed.signature);
+  if (padding !== crypto.constants.RSA_PKCS1_PSS_PADDING) {
+    return crypto.verify(hash, signed, { key: publicKey, padding }, signature);
+  }
+  // Node has no independent MGF hash option. A validated RSA-PSS SPKI lets
+  // OpenSSL apply the CSR's hash/MGF/salt constraints to the same RSA key.
+  const constrained = new asn1X509.SubjectPublicKeyInfo({
+    algorithm: parsed.signatureAlgorithm,
+    subjectPublicKey: parsed.certificationRequestInfo.subjectPKInfo.subjectPublicKey,
+  });
+  try {
+    const key = crypto.createPublicKey({
+      key: asn1.encodeASN(constrained),
+      format: 'der',
+      type: 'spki',
+    });
+    return crypto.verify(hash, signed, { key, padding, saltLength }, signature);
+  } catch {
+    // OpenSSL throws for parameters it cannot apply, such as MGF1-MD5 or a salt longer
+    // than the key allows. A signature the runtime cannot check is not a proof.
+    return false;
+  }
 }
 
 /** @internal */

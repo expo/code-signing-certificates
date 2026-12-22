@@ -58,13 +58,20 @@ jobs:
       - run: yarn --frozen-lockfile
       - name: Check npm and Yarn archives, installed consumers and OpenSSL interoperability
         run: PACKED_OUTPUT="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      # The consumers mode fails unless every installed check runs. The suite logs the
+      # Node and OpenSSL versions of each run.
       - uses: actions/setup-node@v4
         with:
           node-version: 20.18.3
-      - name: Run installed consumers on Node 20
-        run: PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs
+      - name: Run installed consumers on Node 20.18.3
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
       - uses: actions/setup-node@v4
         with:
           node-version: 22.0.0
-      - name: Run installed consumers on Node 22
-        run: PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs
+      - name: Run installed consumers on Node 22.0.0
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+      - name: Run installed consumers on Node 22.16.0
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs

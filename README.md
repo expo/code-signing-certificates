@@ -62,10 +62,11 @@ Run `node --test scripts/packed-test.mjs` with npm, Yarn Classic, tar and OpenSS
 available. This builds a clean candidate and checks both archive formats, installed
 consumers and certificate chains. Set `PACKED_OUTPUT` to a file path to keep the npm
 archive. To repeat the installed consumer checks on a different supported Node version,
-use the same file with the command below.
+use the same file with the command below. This mode fails unless every installed check
+runs, so do not select the checks with a test name filter.
 
 ```sh
-PACKED_TARBALL=/path/to/candidate.tgz node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs
+PACKED_MODE=consumers PACKED_TARBALL=/path/to/candidate.tgz node --test scripts/packed-test.mjs
 ```
 
 The suite compiles a cross-version consumer that exchanges PEM. Set

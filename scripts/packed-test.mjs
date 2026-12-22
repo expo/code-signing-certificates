@@ -11,6 +11,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
@@ -30,6 +31,28 @@ const run = (cwd, command, args) =>
   execFileSync(command, args, { cwd, encoding: 'utf8', stdio: 'pipe' });
 let tarball;
 
+// PACKED_MODE=consumers runs only the installed runtime checks on the archive in
+// PACKED_TARBALL. These checks need no development tools, so they also run on the minimum
+// supported Node versions. Do not select them with a test name filter instead: a filter
+// that matches no test still passes.
+const mode = process.env.PACKED_MODE ?? 'all';
+assert.ok(['all', 'consumers'].includes(mode), 'Unknown PACKED_MODE: ' + mode);
+const consumersOnly = mode === 'consumers';
+assert.ok(
+  !consumersOnly || process.env.PACKED_TARBALL,
+  'PACKED_MODE=consumers requires PACKED_TARBALL'
+);
+const toolingTest = consumersOnly ? () => {} : test;
+const consumerTests = [];
+const completedConsumerTests = [];
+function consumerTest(title, check) {
+  consumerTests.push(title);
+  test(title, async () => {
+    await check();
+    completedConsumerTests.push(title);
+  });
+}
+
 // The consumers live below the checkout. Node and TypeScript search ancestor directories,
 // so they could find the repository's development dependencies and hide a broken package.
 // The checks that use this function make such a lookup fail.
@@ -38,11 +61,19 @@ const inside = (parent, file) => {
   return !relative.startsWith('..') && !path.isAbsolute(relative);
 };
 
-after(() => rmSync(work, { recursive: true, force: true }));
+after(() => {
+  rmSync(work, { recursive: true, force: true });
+  // A run in this mode passes only when every installed check ran and passed.
+  if (consumersOnly) assert.deepEqual(completedConsumerTests, consumerTests);
+});
 before(() => {
+  process.stdout.write(
+    JSON.stringify({ node: process.version, openssl: process.versions.openssl, mode }) + '\n'
+  );
   // Reuse the exact artifact built on Node 24 for the minimum-runtime checks.
   if (process.env.PACKED_TARBALL) {
     tarball = path.resolve(process.env.PACKED_TARBALL);
+    assert.ok(statSync(tarball).isFile());
     return;
   }
   // Pack from a clean staging directory without touching the developer's build or keys.
@@ -98,7 +129,7 @@ function checkContents(archive) {
   }
 }
 
-test(
+toolingTest(
   'the file allowlist excludes stale build products',
   { skip: !!process.env.PACKED_TARBALL },
   () => {
@@ -110,8 +141,8 @@ test(
   }
 );
 
-test('npm pack includes only production artifacts', () => checkContents(tarball));
-test(
+toolingTest('npm pack includes only production artifacts', () => checkContents(tarball));
+toolingTest(
   'Yarn Classic pack includes only production artifacts',
   { skip: !!process.env.PACKED_TARBALL },
   () => {
@@ -199,34 +230,37 @@ function foreignReferences(packageDir, file, text = read(path.join(packageDir, f
   ];
 }
 
-test('the packed declarations and bundle refer only to package files and Node built-ins', () => {
-  const packageDir = path.join(work, 'archive/package');
-  mkdirSync(path.dirname(packageDir));
-  run(work, 'tar', ['-xzf', tarball, '-C', path.dirname(packageDir)]);
-  const files = readdirSync(path.join(packageDir, 'build'))
-    .filter((file) => /\.(d\.ts|js)$/.test(file))
-    .map((file) => 'build/' + file);
-  assert.deepEqual(files.sort(), ['build/main.d.ts', 'build/main.js', 'build/x509.d.ts']);
-  for (const file of files) assert.deepEqual(foreignReferences(packageDir, file), [], file);
-  // Confirm that the scan reads the import forms these files use.
-  const bundle = read(path.join(packageDir, 'build/main.js'));
-  assert.match(bundle, /require\("node:crypto"\)/);
-  assert.deepEqual(
-    foreignReferences(packageDir, 'build/main.js', bundle + '\nrequire("asn1js");'),
-    ['asn1js']
-  );
-  assert.deepEqual(
-    foreignReferences(
-      packageDir,
-      'build/x509.d.ts',
-      `/// <reference types="jest" />
+toolingTest(
+  'the packed declarations and bundle refer only to package files and Node built-ins',
+  () => {
+    const packageDir = path.join(work, 'archive/package');
+    mkdirSync(path.dirname(packageDir));
+    run(work, 'tar', ['-xzf', tarball, '-C', path.dirname(packageDir)]);
+    const files = readdirSync(path.join(packageDir, 'build'))
+      .filter((file) => /\.(d\.ts|js)$/.test(file))
+      .map((file) => 'build/' + file);
+    assert.deepEqual(files.sort(), ['build/main.d.ts', 'build/main.js', 'build/x509.d.ts']);
+    for (const file of files) assert.deepEqual(foreignReferences(packageDir, file), [], file);
+    // Confirm that the scan reads the import forms these files use.
+    const bundle = read(path.join(packageDir, 'build/main.js'));
+    assert.match(bundle, /require\("node:crypto"\)/);
+    assert.deepEqual(
+      foreignReferences(packageDir, 'build/main.js', bundle + '\nrequire("asn1js");'),
+      ['asn1js']
+    );
+    assert.deepEqual(
+      foreignReferences(
+        packageDir,
+        'build/x509.d.ts',
+        `/// <reference types="jest" />
         import type { Certificate } from '@peculiar/asn1-x509';
         export * from './asn1';
         export declare const parsed: Certificate;`
-    ),
-    ['@peculiar/asn1-x509', './asn1', 'jest']
-  );
-});
+      ),
+      ['@peculiar/asn1-x509', './asn1', 'jest']
+    );
+  }
+);
 
 const der = (pem) => Buffer.from(pem.replace(/-----[^\n]+-----|\s/g, ''), 'base64');
 const workflows = {
@@ -295,7 +329,7 @@ for (const [label, options] of [
   let consumer;
   for (const format of ['CommonJS', 'ESM']) {
     for (const [operation, exercise] of Object.entries(workflows)) {
-      test([label, format, operation].join(' / '), async () => {
+      consumerTest([label, format, operation].join(' / '), async () => {
         consumer ??= install(label, options);
         const api = format === 'CommonJS' ? consumer.api : await import(consumer.esm);
         exercise(api);
@@ -304,7 +338,7 @@ for (const [label, options] of [
   }
 }
 
-test('openssl verifies the packed CSR and issued leaf with the example CA chain', () => {
+toolingTest('openssl verifies the packed CSR and issued leaf with the example CA chain', () => {
   const { dir, api } = install('interop');
   const csr = api.convertCSRToCSRPEM(api.generateCSR(api.generateKeyPair(), 'External verifier'));
   writeFileSync(path.join(dir, 'request.pem'), csr);
@@ -354,7 +388,7 @@ test('openssl verifies the packed CSR and issued leaf with the example CA chain'
   );
 });
 
-test('the manifest scripts reproduce and verify the historical signature', () => {
+toolingTest('the manifest scripts reproduce and verify the historical signature', () => {
   const tsx = path.join(root, 'node_modules/.bin/tsx');
   const check = path.join(root, 'scripts/sanityCheckSignature.ts');
   const signature = run(work, tsx, [path.join(root, 'scripts/signManifestForTesting.ts')]).trim();
@@ -420,14 +454,14 @@ function compile(dir, source) {
   }
 }
 
-test('a TypeScript consumer can use the emitted declarations', () => {
+toolingTest('a TypeScript consumer can use the emitted declarations', () => {
   compile(
     install('single-types', nodeTypes(20)).dir,
     directExchange.replace('./second/index', name)
   );
 });
 
-test('the consumer check rejects a declaration that needs a repository dependency', () => {
+toolingTest('the consumer check rejects a declaration that needs a repository dependency', () => {
   const { dir } = install('leaked-types', nodeTypes(20));
   const declarations = path.join(dir, 'node_modules', name, 'build/x509.d.ts');
   writeFileSync(
@@ -442,7 +476,7 @@ test('the consumer check rejects a declaration that needs a repository dependenc
   );
 });
 
-test('declaration-only modules are private in TypeScript and Node', () => {
+toolingTest('declaration-only modules are private in TypeScript and Node', () => {
   const { dir } = install('private-subpaths', nodeTypes(24));
   compile(
     dir,
@@ -473,7 +507,7 @@ function installDistinctIdentities(label) {
   return dir;
 }
 
-test('distinct package identities exchange certificates and CSRs through PEM', () => {
+toolingTest('distinct package identities exchange certificates and CSRs through PEM', () => {
   const dir = installDistinctIdentities('pem-types');
   compile(
     dir,
@@ -493,12 +527,15 @@ test('distinct package identities exchange certificates and CSRs through PEM', (
 // Direct object assignment across versions is outside the public TypeScript contract.
 // Keep an opt-in probe for evaluating future declaration changes.
 if (process.env.CHECK_CROSS_VERSION_TYPES === '1') {
-  test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
-    compile(installDistinctIdentities('types'), directExchange);
-  });
+  toolingTest(
+    'synthetic distinct package identities permit typed certificate and CSR exchange',
+    () => {
+      compile(installDistinctIdentities('types'), directExchange);
+    }
+  );
 }
 
-test('example fixtures distinguish a valid chain from each named failure', () => {
+toolingTest('example fixtures distinguish a valid chain from each named failure', () => {
   const dir = path.join(work, 'generated-test-data');
   mkdirSync(path.join(dir, 'privatekeys'), { recursive: true });
   run(work, path.join(root, 'node_modules/.bin/tsx'), [

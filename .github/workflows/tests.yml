@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ['20.18.3', '22.0.0', '24.x']
+        node-version: ['20.18.3', '22.0.0', '22.16.0', '24.x']
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - run: node -p "[process.version, process.versions.openssl]"
       - run: yarn test --coverage=${{ matrix.node-version == '24.x' }}
       - uses: codecov/codecov-action@v5
         if: matrix.node-version == '24.x'

@@ -3,8 +3,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { X509Certificate, verify } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const scratch = path.join(root, '.scratch');
 mkdirSync(scratch, { recursive: true });
-const work = mkdtempSync(path.join(scratch, 'pack-test-'));
+const work = realpathSync(mkdtempSync(path.join(scratch, 'pack-test-')));
 const staging = path.join(work, 'staging');
 const name = '@expo/code-signing-certificates';
 const read = (file) => readFileSync(file, 'utf8');
@@ -20,6 +29,14 @@ const fixture = (file) => read(path.join(root, 'src/__tests__/fixtures', file));
 const run = (cwd, command, args) =>
   execFileSync(command, args, { cwd, encoding: 'utf8', stdio: 'pipe' });
 let tarball;
+
+// The consumers live below the checkout. Node and TypeScript search ancestor directories,
+// so they could find the repository's development dependencies and hide a broken package.
+// The checks that use this function make such a lookup fail.
+const inside = (parent, file) => {
+  const relative = path.relative(parent, file);
+  return !relative.startsWith('..') && !path.isAbsolute(relative);
+};
 
 after(() => rmSync(work, { recursive: true, force: true }));
 before(() => {
@@ -143,8 +160,73 @@ function install(label, extra = []) {
   }
   const esm = path.join(dir, 'consumer.mjs');
   writeFileSync(esm, "export * from '@expo/code-signing-certificates';");
-  return { dir, api: requireFromConsumer(name), esm: pathToFileURL(esm).href };
+  const loadedBefore = new Set(Object.keys(requireFromConsumer.cache));
+  const api = requireFromConsumer(name);
+  const loaded = Object.keys(requireFromConsumer.cache).filter((file) => !loadedBefore.has(file));
+  assert.deepEqual(
+    loaded.filter((file) => !inside(dir, file)),
+    [],
+    'The package loaded a module from outside the consumer'
+  );
+  return { dir, api, esm: pathToFileURL(esm).href };
 }
+
+// Lists the modules a packed file refers to that are neither Node built-ins nor
+// files of the package itself.
+function foreignReferences(packageDir, file, text = read(path.join(packageDir, file))) {
+  const typescript = createRequire(import.meta.url)('typescript');
+  const { importedFiles, referencedFiles, typeReferenceDirectives } = typescript.preProcessFile(
+    text,
+    true,
+    true
+  );
+  const packed = (specifier) =>
+    /^\.\.?\//.test(specifier) &&
+    ['', '.d.ts', '.js'].some((extension) => {
+      const target = path.resolve(packageDir, path.dirname(file), specifier + extension);
+      return (
+        inside(packageDir, target) &&
+        readdirSync(path.dirname(target)).includes(path.basename(target))
+      );
+    });
+  return [
+    ...[...importedFiles, ...referencedFiles]
+      .map((reference) => reference.fileName)
+      .filter((specifier) => !isBuiltin(specifier) && !packed(specifier)),
+    ...typeReferenceDirectives
+      .map((reference) => reference.fileName)
+      .filter((types) => types !== 'node'),
+  ];
+}
+
+test('the packed declarations and bundle refer only to package files and Node built-ins', () => {
+  const packageDir = path.join(work, 'archive/package');
+  mkdirSync(path.dirname(packageDir));
+  run(work, 'tar', ['-xzf', tarball, '-C', path.dirname(packageDir)]);
+  const files = readdirSync(path.join(packageDir, 'build'))
+    .filter((file) => /\.(d\.ts|js)$/.test(file))
+    .map((file) => 'build/' + file);
+  assert.deepEqual(files.sort(), ['build/main.d.ts', 'build/main.js', 'build/x509.d.ts']);
+  for (const file of files) assert.deepEqual(foreignReferences(packageDir, file), [], file);
+  // Confirm that the scan reads the import forms these files use.
+  const bundle = read(path.join(packageDir, 'build/main.js'));
+  assert.match(bundle, /require\("node:crypto"\)/);
+  assert.deepEqual(
+    foreignReferences(packageDir, 'build/main.js', bundle + '\nrequire("asn1js");'),
+    ['asn1js']
+  );
+  assert.deepEqual(
+    foreignReferences(
+      packageDir,
+      'build/x509.d.ts',
+      `/// <reference types="jest" />
+        import type { Certificate } from '@peculiar/asn1-x509';
+        export * from './asn1';
+        export declare const parsed: Certificate;`
+    ),
+    ['@peculiar/asn1-x509', './asn1', 'jest']
+  );
+});
 
 const der = (pem) => Buffer.from(pem.replace(/-----[^\n]+-----|\s/g, ''), 'base64');
 const workflows = {
@@ -298,31 +380,70 @@ const directExchange = `${typescriptConsumer}
   a.convertCertificateToCertificatePEM(cert);
 `;
 
+// Each TypeScript consumer installs its own Node types. The first uses the types for the
+// minimum supported Node line.
+const nodeTypes = (major) => ['@types/node@' + major];
+
 function compile(dir, source) {
   writeFileSync(path.join(dir, 'consumer.ts'), source);
-  const result = spawnSync(
-    path.join(root, 'node_modules/.bin/tsc'),
-    [
-      '--ignoreConfig',
-      '--target',
-      'es2022',
-      '--module',
-      'nodenext',
-      '--types',
-      'node',
-      'consumer.ts',
-    ],
-    { cwd: dir, encoding: 'utf8' }
-  );
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const compilerFiles = path.dirname(createRequire(import.meta.url).resolve('typescript'));
+  for (const module of ['nodenext', 'commonjs']) {
+    const result = spawnSync(
+      path.join(root, 'node_modules/.bin/tsc'),
+      [
+        '--ignoreConfig',
+        '--strict',
+        '--target',
+        'es2022',
+        '--module',
+        module,
+        '--types',
+        'node',
+        '--listFiles',
+        'consumer.ts',
+      ],
+      { cwd: dir, encoding: 'utf8' }
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    // The compiler exits successfully when an ancestor directory supplies a missing
+    // module. Require every input to come from the consumer or the compiler itself.
+    const inputs = result.stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((file) => path.resolve(dir, file));
+    assert.ok(inputs.includes(path.join(dir, 'consumer.ts')), result.stdout);
+    assert.deepEqual(
+      inputs.filter((file) => !inside(dir, file) && !inside(compilerFiles, file)),
+      [],
+      'The compiler read files from outside the consumer'
+    );
+  }
 }
 
 test('a TypeScript consumer can use the emitted declarations', () => {
-  compile(install('single-types').dir, directExchange.replace('./second/index', name));
+  compile(
+    install('single-types', nodeTypes(20)).dir,
+    directExchange.replace('./second/index', name)
+  );
+});
+
+test('the consumer check rejects a declaration that needs a repository dependency', () => {
+  const { dir } = install('leaked-types', nodeTypes(20));
+  const declarations = path.join(dir, 'node_modules', name, 'build/x509.d.ts');
+  writeFileSync(
+    declarations,
+    "import type { Certificate } from '@peculiar/asn1-x509';\n" +
+      'export declare const parsed: Certificate;\n' +
+      read(declarations)
+  );
+  assert.throws(
+    () => compile(dir, directExchange.replace('./second/index', name)),
+    /outside the consumer[^]*@peculiar\/asn1-x509/
+  );
 });
 
 test('declaration-only modules are private in TypeScript and Node', () => {
-  const { dir } = install('private-subpaths');
+  const { dir } = install('private-subpaths', nodeTypes(24));
   compile(
     dir,
     `
@@ -340,7 +461,7 @@ test('declaration-only modules are private in TypeScript and Node', () => {
 });
 
 function installDistinctIdentities(label) {
-  const { dir } = install(label);
+  const { dir } = install(label, nodeTypes(24));
   const installed = path.join(dir, 'node_modules', name);
   const second = path.join(dir, 'second', 'node_modules', name);
   cpSync(installed, second, { recursive: true });

@@ -44,7 +44,13 @@ export function nameFromAttributes(attributes: NameAttribute[]): asn1X509.Name {
     attributes.map((attribute) => {
       const type = nameOIDs[attribute.name ?? attribute.shortName ?? ''];
       assert(type, 'Unknown distinguished name attribute');
-      const value = new asn1X509.AttributeValue({ printableString: attribute.value });
+      const text = attribute.value;
+      assert(text.length > 0 && !/[\ud800-\udfff]/u.test(text), 'Invalid distinguished name value');
+      const printable = /^[A-Za-z0-9 '()+,./:=?-]+$/.test(text);
+      assert(printable || type !== nameOIDs['countryName'], 'Invalid country name');
+      const value = new asn1X509.AttributeValue(
+        printable ? { printableString: text } : { utf8String: text }
+      );
       return new asn1X509.RelativeDistinguishedName([
         new asn1X509.AttributeTypeAndValue({ type, value }),
       ]);

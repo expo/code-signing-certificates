@@ -246,6 +246,9 @@ describe('certificate builder and original bytes', () => {
     expect(Buffer.from(eku!.extnValue.buffer)).toEqual(Buffer.from([48, 0]));
   });
   it('requires a recognized name and complete custom extensions', () => {
+    expect(() =>
+      createCertificate({ ...parameters, subject: [{ name: 'countryName', value: '東京' }] })
+    ).toThrow('Invalid country name');
     expect(() => createCertificate({ ...parameters, subject: [{ value: 'unknown' }] })).toThrow(
       'Unknown distinguished name attribute'
     );

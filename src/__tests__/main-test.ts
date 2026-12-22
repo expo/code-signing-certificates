@@ -753,6 +753,7 @@ describe('public generation and validation contract', () => {
     }
   );
   test.each([
+    ["AZaz09 '()+,-./:=?", 19],
     ['Expo test', 19],
     ['Montréal', 12],
     ['東京', 12],
@@ -774,6 +775,14 @@ describe('public generation and validation contract', () => {
       expect(Buffer.from(value.valueBeforeDecodeView)).toEqual(
         Buffer.concat([Buffer.from([tag, bytes.length]), bytes])
       );
+    }
+  );
+
+  test.each(['', '\ud800', 'name\udfff'])(
+    'rejects an empty or ill-formed common name %p',
+    (name) => {
+      expect(() => generateCSR(keyPair, name)).toThrow('Invalid distinguished name value');
+      expect(() => generate(name)).toThrow('Invalid distinguished name value');
     }
   );
 

@@ -16,8 +16,11 @@
     "url": "https://github.com/expo/code-signing-certificates.git"
   },
   "files": [
-    "build",
-    "!build/__tests__"
+    "build/main.js",
+    "build/main.js.map",
+    "build/main.d.ts",
+    "build/x509.d.ts",
+    "build/NOTICE.txt"
   ],
   "main": "build/main.js",
   "types": "build/main.d.ts",

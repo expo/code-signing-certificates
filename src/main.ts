@@ -315,10 +315,14 @@ export function generateCSR(
 }
 
 /**
- * For use by a server to generate a development certificate (good for 30 days) for a particular
+ * For use by a server to generate a development certificate for a particular
  * appId and scopeKey (Expo project manifest fields verified by the client during certificate validation).
  *
- * Note that this function assumes the issuer is trusted, and that the user that created the CSR and issued
+ * Dates use local calendar arithmetic. Month overflow and daylight saving transitions can
+ * make the validity interval differ from 30 days.
+ *
+ * The caller must verify the issuer is a valid, trusted CA with the matching private key.
+ * This function assumes the user that created the CSR and issued
  * the request has permission to sign manifests for the appId and scopeKey. This constraint must be
  * verified on the server before calling this method.
  *
@@ -326,7 +330,7 @@ export function generateCSR(
  * @param issuerCertificate parent certificate (should be a CA) of the resulting certificate
  * @param csr certificate signing request containing the user's public key
  * @param appId app ID (UUID) of the app that the resulting certificate will sign the development manifest for
- * @param scopeKey scope key of the app that the resuting certificate will sign the development manifest for
+ * @param scopeKey scope key of the app that the resulting certificate will sign the development manifest for
  * @returns certificate to use to sign development manifests
  */
 export function generateDevelopmentCertificateFromCSR(

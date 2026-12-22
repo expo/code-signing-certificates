@@ -7,7 +7,16 @@ A library for working with expo-updates code signing certificates.
 Keys are now native Node `KeyObject`s, and certificates and CSRs use package-owned types.
 Replace Forge type annotations with the package's exported types; Forge inspection and mutation
 methods are no longer available. Existing Expo credentials and manifest signatures
-remain interoperable. Helpers remain synchronous.
+remain interoperable. Helpers remain synchronous. Supported runtimes are Node 20.18.3 or
+later in the 20.x line and Node 22 or later. Exchange certificates and CSRs between
+different package versions through PEM. TypeScript treats their wrapper classes as
+distinct types across versions.
+
+- PEM output uses LF line endings. Common names must be nonempty, well-formed Unicode.
+  Names outside the ASN.1 PrintableString repertoire use UTF8String. Issuance preserves
+  the CSR's subject, including UTF-8 values and multi-valued relative distinguished names.
+- Self-signed validation compares the DER encodings of the parsed issuer and subject.
+  Two names can display identically while using different string types or grouping.
 
 - PEM imports read the first block. Compact blocks, JavaScript whitespace in the Base64
   body, surrounding quotes or assignment text, and adjacent blocks are supported.
@@ -22,6 +31,12 @@ remain interoperable. Helpers remain synchronous.
 - Self-signed generation requires a strictly later end time. Both dates are truncated
   to whole seconds when encoded. A positive subsecond interval can encode to a single
   instant, so use a longer interval when a usable validity window is required.
+
+Before issuing a development certificate, the server must authorize the requester for
+the project and check the issuer's trust, CA status, validity and private key match.
+Issuance uses local calendar dates. It starts yesterday and sets the end date to
+yesterday's day of the month plus 30 in the current month. Month overflow can extend
+the interval, and daylight saving changes can shift its duration by an hour.
 
 [![tests](https://github.com/expo/code-signing-certificates/workflows/tests/badge.svg)](https://github.com/expo/code-signing-certificates/actions?query=workflow%3Atests)
 [![codecov](https://codecov.io/gh/expo/code-signing-certificates/branch/main/graph/badge.svg?token=tZvsh5UDLO)](https://codecov.io/gh/expo/code-signing-certificates)

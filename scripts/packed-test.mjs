@@ -29,7 +29,7 @@ before(() => {
     'package.json',
     'README.md',
     'LICENSE',
-    '.npmignore',
+    '.gitignore',
     'src',
     'scripts',
     'tsconfig.json',
@@ -39,6 +39,7 @@ before(() => {
   }
   writeFileSync(path.join(staging, 'unrelated.txt'), 'must stay local');
   run(root, 'yarn', ['tsc', '--outDir', path.join(staging, 'build')]);
+  writeFileSync(path.join(staging, 'build/obsolete.js'), 'must stay local');
   const [packed] = JSON.parse(
     run(staging, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work])
   );
@@ -304,9 +305,13 @@ test('distinct package identities exchange certificates and CSRs through PEM', (
   run(dir, process.execPath, ['consumer.js']);
 });
 
-test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
-  compile(installDistinctIdentities('types'), directExchange);
-});
+// Direct object assignment across versions is outside the public TypeScript contract.
+// Keep an opt-in probe for evaluating future declaration changes.
+if (process.env.CHECK_CROSS_VERSION_TYPES === '1') {
+  test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
+    compile(installDistinctIdentities('types'), directExchange);
+  });
+}
 
 test('example fixtures distinguish a valid chain from each named failure', () => {
   const dir = path.join(work, 'generated-test-data');

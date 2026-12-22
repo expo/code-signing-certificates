@@ -130,12 +130,20 @@ function certificateTime(date: Date): asn1X509.Time {
     : new asn1X509.Time({ utcTime: encodedDate });
 }
 
+function generateSerialNumber(): string {
+  let serial: string;
+  do {
+    serial = toPositiveHex(crypto.randomBytes(9).toString('hex'));
+  } while (/^0+$/.test(serial));
+  return serial;
+}
+
 export function createCertificate(parameters: CertificateParameters): x509.CodeSigningCertificate {
   assert(
     parameters.publicKey.type === 'public' && parameters.publicKey.asymmetricKeyType === 'rsa',
     'Expected RSA public key'
   );
-  const serial = parameters.serialNumber ?? toPositiveHex(crypto.randomBytes(9).toString('hex'));
+  const serial = parameters.serialNumber ?? generateSerialNumber();
   const validity = new asn1X509.Validity();
   validity.notBefore = certificateTime(parameters.notBefore);
   validity.notAfter = certificateTime(parameters.notAfter);

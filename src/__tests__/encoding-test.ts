@@ -420,7 +420,8 @@ test.each([0, 128])('never issues a zero serial after clearing the leading bit o
     const { serialNumber: _serial, ...options } = parameters;
     const cert = createCertificate(options);
     const serial = Buffer.from(getCertificateData(cert).parsed.tbsCertificate.serialNumber);
-    expect(serial.some((byte) => byte !== 0)).toBe(true);
+    expect(random.mock.calls).toEqual([[9], [9]]);
+    expect(serial).toEqual(Buffer.alloc(9, 1));
   } finally {
     random.mockRestore();
   }

@@ -24,6 +24,13 @@
   ],
   "main": "build/main.js",
   "types": "build/main.d.ts",
+  "exports": {
+    ".": {
+      "types": "./build/main.d.ts",
+      "default": "./build/main.js"
+    },
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "tsc": "node scripts/build.mjs",
     "prepublishOnly": "yarn clean && yarn tsc",

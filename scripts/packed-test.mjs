@@ -312,6 +312,24 @@ test('a TypeScript consumer can use the emitted declarations', () => {
   compile(install('single-types').dir, directExchange.replace('./second/index', name));
 });
 
+test('declaration-only modules are private in TypeScript and Node', () => {
+  const { dir } = install('private-subpaths');
+  compile(
+    dir,
+    `
+    // @ts-expect-error Internal declarations have no public runtime module.
+    import { parseCertificate } from '${name}/build/x509';
+    void parseCertificate;
+  `
+  );
+  const resolve = createRequire(path.join(dir, 'package.json')).resolve;
+  assert.throws(() => resolve(name + '/build/x509'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  assert.equal(
+    resolve(name + '/package.json'),
+    path.join(dir, 'node_modules', name, 'package.json')
+  );
+});
+
 function installDistinctIdentities(label) {
   const { dir } = install(label);
   const installed = path.join(dir, 'node_modules', name);

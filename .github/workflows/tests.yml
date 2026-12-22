@@ -10,22 +10,68 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [22.x, 24.x]
+        node-version: ['20.18.3', '22.0.0', '22.16.0', '24.x']
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      # Development tools need newer Node than the minimum supported runtime.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: yarn
+      - run: yarn --frozen-lockfile
+      - name: Check formatting and types
+        if: matrix.node-version == '24.x'
+        run: |
+          yarn lint
+          yarn typecheck
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: node -p "[process.version, process.versions.openssl]"
+      - run: yarn test --coverage=${{ matrix.node-version == '24.x' }}
+      # Run every test. A name filter that matches no test would still pass.
+      - name: Check local calendar arithmetic across daylight saving time and ahead of UTC
+        if: matrix.node-version == '24.x'
+        run: |
+          TZ=America/New_York yarn test
+          TZ=Asia/Tokyo yarn test
+      - uses: codecov/codecov-action@v5
+        if: matrix.node-version == '24.x'
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage/clover.xml
+          flags: unittest
+          fail_ci_if_error: true
+
+  packed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 24.x
           cache: yarn
       - run: yarn --frozen-lockfile
-      - run: yarn lint
-      - run: yarn typecheck
-      - run: yarn test -- --coverage
-      - uses: codecov/codecov-action@v1
+      - name: Check npm and Yarn archives, installed consumers and OpenSSL interoperability
+        run: PACKED_OUTPUT="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      # The consumers mode fails unless every installed check runs. The suite logs the
+      # Node and OpenSSL versions of each run.
+      - uses: actions/setup-node@v4
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage/clover.xml
-          flags: unittest
-          fail_ci_if_error: true
+          node-version: 20.18.3
+      - name: Run installed consumers on Node 20.18.3
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.0.0
+      - name: Run installed consumers on Node 22.0.0
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+      - name: Run installed consumers on Node 22.16.0
+        run: PACKED_MODE=consumers PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs

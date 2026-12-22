@@ -31,6 +31,9 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - run: node -p "[process.version, process.versions.openssl]"
       - run: yarn test --coverage=${{ matrix.node-version == '24.x' }}
+      - name: Check local calendar arithmetic across daylight saving time
+        if: matrix.node-version == '24.x'
+        run: TZ=America/New_York yarn test --testNamePattern='preserves local calendar'
       - uses: codecov/codecov-action@v5
         if: matrix.node-version == '24.x'
         with:
@@ -38,3 +41,27 @@ jobs:
           files: ./coverage/clover.xml
           flags: unittest
           fail_ci_if_error: true
+
+  packed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: yarn
+      - run: yarn --frozen-lockfile
+      - name: Check npm and Yarn archives, installed consumers and OpenSSL interoperability
+        run: PACKED_OUTPUT="$RUNNER_TEMP/candidate.tgz" node --test scripts/packed-test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.18.3
+      - name: Run installed consumers on Node 20
+        run: PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.0.0
+      - name: Run installed consumers on Node 22
+        run: PACKED_TARBALL="$RUNNER_TEMP/candidate.tgz" node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs

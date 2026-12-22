@@ -23,6 +23,11 @@ let tarball;
 
 after(() => rmSync(work, { recursive: true, force: true }));
 before(() => {
+  // Reuse the exact artifact built on Node 24 for the minimum-runtime checks.
+  if (process.env.PACKED_TARBALL) {
+    tarball = path.resolve(process.env.PACKED_TARBALL);
+    return;
+  }
   // Pack from a clean staging directory without touching the developer's build or keys.
   mkdirSync(staging);
   for (const item of [
@@ -44,6 +49,7 @@ before(() => {
     run(staging, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work])
   );
   tarball = path.join(work, packed.filename);
+  if (process.env.PACKED_OUTPUT) cpSync(tarball, process.env.PACKED_OUTPUT);
 });
 
 function checkContents(archive) {
@@ -70,17 +76,29 @@ function checkContents(archive) {
 }
 
 test('npm pack includes only production artifacts', () => checkContents(tarball));
-test('Yarn Classic pack includes only production artifacts', () => {
-  const archive = path.join(work, 'yarn.tgz');
-  run(staging, 'yarn', ['pack', '--filename', archive]);
-  checkContents(archive);
-});
+test(
+  'Yarn Classic pack includes only production artifacts',
+  { skip: !!process.env.PACKED_TARBALL },
+  () => {
+    const archive = path.join(work, 'yarn.tgz');
+    run(staging, 'yarn', ['pack', '--filename', archive]);
+    checkContents(archive);
+  }
+);
 
 function install(label, extra = []) {
   const dir = path.join(work, label);
   mkdirSync(dir);
   writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: label, private: true }));
-  run(dir, 'npm', ['install', '--ignore-scripts', '--no-fund', '--no-audit', ...extra, tarball]);
+  run(dir, 'npm', [
+    'install',
+    '--omit=dev',
+    '--ignore-scripts',
+    '--no-fund',
+    '--no-audit',
+    ...extra,
+    tarball,
+  ]);
   const requireFromConsumer = createRequire(path.join(dir, 'package.json'));
   assert.equal(
     requireFromConsumer.resolve(name),

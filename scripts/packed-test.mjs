@@ -603,33 +603,51 @@ consumerTest('copies / each installed copy accepts objects from the other', () =
   }
 });
 
-toolingTest('openssl verifies the packed CSR and issued leaf with the example CA chain', () => {
+const tsx = path.join(root, 'node_modules/.bin/tsx');
+const runScript = (cwd, script) => run(cwd, tsx, [path.join(root, 'scripts', script)]);
+const certificateText = (cwd, file) =>
+  run(cwd, 'openssl', ['x509', '-in', file, '-noout', '-text']);
+// OpenSSL prints the two critical usage extensions of a code-signing certificate like this.
+const codeSigningUsages =
+  /X509v3 Key Usage: critical\s+Digital Signature\s+X509v3 Extended Key Usage: critical\s+Code Signing\s/;
+
+toolingTest('openssl verifies packed CSRs and issued leaves with the example CA chain', () => {
   const { dir, api } = install('interop');
-  const csr = api.convertCSRToCSRPEM(api.generateCSR(api.generateKeyPair(), 'External verifier'));
-  writeFileSync(path.join(dir, 'request.pem'), csr);
-  const result = spawnSync('openssl', ['req', '-in', 'request.pem', '-verify', '-noout'], {
-    cwd: dir,
-    encoding: 'utf8',
+  // The second name needs UTF8String. The first fits PrintableString.
+  const requests = [
+    ['request.pem', 'leaf.pem', 'External verifier'],
+    ['unicode-request.pem', 'unicode-leaf.pem', 'Requester 東京 🚀'],
+  ].map(([requestFile, leafFile, commonName]) => {
+    const csr = api.convertCSRToCSRPEM(api.generateCSR(api.generateKeyPair(), commonName));
+    writeFileSync(path.join(dir, requestFile), csr);
+    const result = spawnSync('openssl', ['req', '-in', requestFile, '-verify', '-noout'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout + result.stderr, /verify OK|verify success|signature verify ok/i);
+    return { csr, leafFile, commonName };
   });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout + result.stderr, /verify OK|verify success|signature verify ok/i);
   mkdirSync(path.join(dir, 'keys'));
-  const tsx = path.join(root, 'node_modules/.bin/tsx');
-  run(dir, tsx, [path.join(root, 'scripts/generateExampleCertificates.ts')]);
+  runScript(dir, 'generateExampleCertificates.ts');
   const intermediate = api.convertCertificatePEMToCertificate(
     read(path.join(dir, 'keys/expo-go-certificate.pem'))
   );
   const key = api.convertPrivateKeyPEMToPrivateKey(
     read(path.join(dir, 'keys/expo-go-private-key.pem'))
   );
-  const issued = api.generateDevelopmentCertificateFromCSR(
-    key,
-    intermediate,
-    api.convertCSRPEMToCSR(csr),
-    'app',
-    'scope'
-  );
-  writeFileSync(path.join(dir, 'leaf.pem'), api.convertCertificateToCertificatePEM(issued));
+  for (const { csr, leafFile, commonName } of requests) {
+    const issued = api.generateDevelopmentCertificateFromCSR(
+      key,
+      intermediate,
+      api.convertCSRPEMToCSR(csr),
+      'app',
+      'scope'
+    );
+    const pem = api.convertCertificateToCertificatePEM(issued);
+    writeFileSync(path.join(dir, leafFile), pem);
+    assert.equal(new X509Certificate(pem).subject, 'CN=' + commonName);
+  }
   const args = [
     'verify',
     '-attime',
@@ -637,11 +655,12 @@ toolingTest('openssl verifies the packed CSR and issued leaf with the example CA
     '-CAfile',
     'keys/expo-root-certificate.pem',
   ];
-  for (const leaf of ['keys/development-certificate.pem', 'leaf.pem']) {
+  for (const leaf of ['keys/development-certificate.pem', 'leaf.pem', 'unicode-leaf.pem']) {
     assert.match(
       run(dir, 'openssl', [...args, '-untrusted', 'keys/expo-go-certificate.pem', leaf]),
       /: OK/
     );
+    assert.match(certificateText(dir, leaf), codeSigningUsages);
   }
   const missing = spawnSync('openssl', [...args, 'leaf.pem'], { cwd: dir, encoding: 'utf8' });
   assert.ifError(missing.error);
@@ -654,11 +673,100 @@ toolingTest('openssl verifies the packed CSR and issued leaf with the example CA
 });
 
 toolingTest('the manifest scripts reproduce and verify the historical signature', () => {
-  const tsx = path.join(root, 'node_modules/.bin/tsx');
-  const check = path.join(root, 'scripts/sanityCheckSignature.ts');
-  const signature = run(work, tsx, [path.join(root, 'scripts/signManifestForTesting.ts')]).trim();
-  assert.ok(signature.length > 0 && read(check).includes(signature));
-  assert.match(run(work, tsx, [check]), /Signature valid!/);
+  const signature = runScript(work, 'signManifestForTesting.ts').trim();
+  const check = read(path.join(root, 'scripts/sanityCheckSignature.ts'));
+  assert.ok(signature.length > 0 && check.includes(signature));
+  assert.match(runScript(work, 'sanityCheckSignature.ts'), /Signature valid!/);
+});
+
+// The script tests below compare script output with one installed copy of the package.
+let scriptConsumer;
+const scriptAPI = () => (scriptConsumer ??= install('scripts')).api;
+// The scripts read the clock twice, so the encoded end can be one second late.
+function assertYearsOfValidity({ notBefore, notAfter }, years) {
+  const expected = new Date(notBefore);
+  expected.setFullYear(expected.getFullYear() + years);
+  const difference = notAfter.getTime() - expected.getTime();
+  assert.ok(difference === 0 || difference === 1000, String(difference));
+}
+
+toolingTest('the self-signed example script writes a certificate that its keys validate', () => {
+  const api = scriptAPI();
+  const dir = path.join(work, 'self-signed');
+  mkdirSync(path.join(dir, 'keys'), { recursive: true });
+  runScript(dir, 'generateExampleSelfSignedCertificate.ts');
+  const pem = read(path.join(dir, 'keys/test-certificate.pem'));
+  const certificate = api.convertCertificatePEMToCertificate(pem);
+  api.validateSelfSignedCertificate(
+    certificate,
+    api.convertKeyPairPEMToKeyPair({
+      privateKeyPEM: read(path.join(dir, 'keys/test-private-key.pem')),
+      publicKeyPEM: read(path.join(dir, 'keys/test-public-key.pem')),
+    })
+  );
+  assertYearsOfValidity(certificate.validity, 100);
+  const native = new X509Certificate(pem);
+  assert.equal(native.subject, 'CN=test');
+  assert.equal(native.issuer, native.subject);
+  assert.ok(native.verify(native.publicKey));
+  assert.match(certificateText(dir, 'keys/test-certificate.pem'), codeSigningUsages);
+});
+
+toolingTest('the Expo Go intermediate script issues a usable CA below an existing root', () => {
+  const api = scriptAPI();
+  const dir = path.join(work, 'intermediate');
+  mkdirSync(path.join(dir, 'keys'), { recursive: true });
+  // The script reads the root key and certificate that this script writes.
+  runScript(dir, 'generateExampleCertificates.ts');
+  const file = (suffix) => read(path.join(dir, 'keys/expo-go-' + suffix + '.pem'));
+  const previous = file('certificate');
+  runScript(dir, 'generateExpoGoIntermediateCertificate.ts');
+  const pem = file('certificate');
+  assert.notEqual(pem, previous);
+  const certificate = api.convertCertificatePEMToCertificate(pem);
+  const key = api.convertPrivateKeyPEMToPrivateKey(file('private-key'));
+  const root = new X509Certificate(read(path.join(dir, 'keys/expo-root-certificate.pem')));
+  const native = new X509Certificate(pem);
+  assert.ok(native.verify(root.publicKey));
+  assert.equal(native.issuer, root.subject);
+  assert.match(native.subject, /^CN=Expo Go Certificate$/m);
+  assert.ok(native.checkPrivateKey(key));
+  assert.ok(api.convertPublicKeyPEMToPublicKey(file('public-key')).equals(native.publicKey));
+  assertYearsOfValidity(certificate.validity, 2);
+  const text = certificateText(dir, 'keys/expo-go-certificate.pem');
+  assert.match(text, /X509v3 Basic Constraints: critical\s+CA:TRUE, pathlen:0\s/);
+  assert.match(
+    text,
+    /X509v3 Key Usage: critical\s+Digital Signature, Certificate Sign, CRL Sign\s/
+  );
+  assert.match(text, /X509v3 Extended Key Usage: critical\s+Code Signing\s/);
+  // Issue a development certificate from the new intermediate and verify the chain.
+  const keys = api.generateKeyPair();
+  const issued = api.generateDevelopmentCertificateFromCSR(
+    key,
+    certificate,
+    api.generateCSR(keys, 'Intermediate script leaf'),
+    'app',
+    'scope'
+  );
+  writeFileSync(path.join(dir, 'leaf.pem'), api.convertCertificateToCertificatePEM(issued));
+  const verifyArguments = [
+    'verify',
+    '-attime',
+    String(Math.floor(certificate.validity.notBefore.getTime() / 1000) + 60),
+    '-CAfile',
+    'keys/expo-root-certificate.pem',
+  ];
+  assert.match(run(dir, 'openssl', [...verifyArguments, 'keys/expo-go-certificate.pem']), /: OK/);
+  assert.match(
+    run(dir, 'openssl', [
+      ...verifyArguments,
+      '-untrusted',
+      'keys/expo-go-certificate.pem',
+      'leaf.pem',
+    ]),
+    /: OK/
+  );
 });
 
 const typescriptConsumer = `
@@ -801,9 +909,81 @@ if (process.env.CHECK_CROSS_VERSION_TYPES === '1') {
 toolingTest('example fixtures distinguish a valid chain from each named failure', () => {
   const dir = path.join(work, 'generated-test-data');
   mkdirSync(path.join(dir, 'privatekeys'), { recursive: true });
-  run(work, path.join(root, 'node_modules/.bin/tsx'), [
-    path.join(root, 'scripts/generateCertificatesForTests.ts'),
-  ]);
+  const output = runScript(work, 'generateCertificatesForTests.ts');
+  const generated = (file) => read(path.join(dir, file));
+  const certificateFiles = readdirSync(dir).filter((file) => file.endsWith('.pem'));
+  const keyFiles = readdirSync(path.join(dir, 'privatekeys'));
+  assert.equal(certificateFiles.length, 18);
+  assert.equal(keyFiles.length, 16);
+  for (const file of keyFiles) {
+    const certificate = new X509Certificate(generated(file.replace('-privateKey', '')));
+    assert.ok(certificate.checkPrivateKey(createPrivateKey(generated('privatekeys/' + file))));
+  }
+
+  // Each self-signed fixture fails validation for the reason in its name.
+  const api = scriptAPI();
+  const validate = (file, keys) => {
+    const privateKey = api.convertPrivateKeyPEMToPrivateKey(
+      generated(`privatekeys/${keys}-privateKey.pem`)
+    );
+    api.validateSelfSignedCertificate(api.convertCertificatePEMToCertificate(generated(file)), {
+      privateKey,
+      publicKey: createPublicKey(privateKey),
+    });
+  };
+  validate('test.pem', 'test');
+  for (const [file, keys, message] of [
+    ['validityExpired.pem', 'validityExpired', 'Certificate validity expired'],
+    ['noKeyUsage.pem', 'noKeyUsage', 'X509v3 Key Usage: Digital Signature not present'],
+    [
+      'noCodeSigningExtendedUsage.pem',
+      'noCodeSigningExtendedUsage',
+      'X509v3 Extended Key Usage: Code Signing not present',
+    ],
+    ['signatureInvalid.pem', 'test', 'Certificate signature not valid'],
+  ]) {
+    assert.throws(() => validate(file, keys), { message }, file);
+  }
+
+  // The printed signatures cover the manifests in the script and verify with the named keys.
+  const script = read(path.join(root, 'scripts/generateCertificatesForTests.ts'));
+  const manifest = (constant) =>
+    Buffer.from(new RegExp(`const ${constant} =\\s+'([^']+)';`).exec(script)[1]);
+  const printed = (label) =>
+    Buffer.from(
+      new RegExp(`^${label} = "sig=\\\\"([A-Za-z0-9+/]+=*)\\\\""$`, 'm').exec(output)[1],
+      'base64'
+    );
+  const publicKey = (file) => new X509Certificate(generated(file)).publicKey;
+  const body = manifest('testNewManifestBody');
+  const otherProjectBody = manifest('testNewManifestBodyIncorrectProjectId');
+  assert.notDeepEqual(body, otherProjectBody);
+  const otherProjectSignature = printed(
+    'testNewManifestBodyValidChainLeafSignatureIncorrectProjectId'
+  );
+  for (const [signature, message, file, valid] of [
+    [printed('testNewManifestBodySignature'), body, 'test.pem', true],
+    [printed('testNewManifestBodyValidChainLeafSignature'), body, 'chainLeaf.pem', true],
+    [otherProjectSignature, otherProjectBody, 'chainLeaf.pem', true],
+    [otherProjectSignature, body, 'chainLeaf.pem', false],
+    [printed('testNewManifestBodySignature'), body, 'chainLeaf.pem', false],
+  ]) {
+    assert.equal(verify('sha256', message, publicKey(file), signature), valid);
+  }
+
+  // Short-form DER OCTET STRING with the Expo project information.
+  const hasProject = (file, scope) => {
+    const payload = Buffer.from('285dc9ca-a25d-4f60-93be-36dc312266d7,' + scope);
+    return new X509Certificate(generated(file)).raw.includes(
+      Buffer.concat([Buffer.from([0x04, payload.length]), payload])
+    );
+  };
+  assert.ok(hasProject('chainLeaf.pem', '@test/app'));
+  assert.ok(!hasProject('chainIntermediate.pem', '@test/app'));
+  assert.ok(hasProject('chainExpoProjectInformationViolationIntermediate.pem', '@fake/other'));
+  assert.ok(hasProject('chainExpoProjectInformationViolationLeaf.pem', '@test/app'));
+  assert.ok(!hasProject('chainExpoProjectInformationViolationLeaf.pem', '@fake/other'));
+
   const libreSSL = run(dir, 'openssl', ['version']).startsWith('LibreSSL');
   const check = (prefix, valid, leaf = prefix + 'Leaf.pem') => {
     const result = spawnSync(
@@ -827,6 +1007,12 @@ toolingTest('example fixtures distinguish a valid chain from each named failure'
     return result.stdout + result.stderr;
   };
   assert.match(check('chain', true), /^chainLeaf\.pem: OK\s*$/);
+  // OpenSSL does not read the project information, so this chain verifies. Only a client
+  // that compares the two project values rejects it.
+  assert.match(
+    check('chainExpoProjectInformationViolation', true),
+    /^chainExpoProjectInformationViolationLeaf\.pem: OK\s*$/
+  );
   assert.match(
     check('chain', false, 'invalidSignatureChainLeaf.pem'),
     /certificate signature failure/i

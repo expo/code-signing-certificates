@@ -51,16 +51,20 @@ function checkContents(archive) {
     .split('\n')
     .map((entry) => entry.replace(/^package\/?/, ''))
     .filter(Boolean);
-  for (const file of ['README.md', 'LICENSE', 'package.json', 'build/main.js', 'build/main.d.ts'])
-    assert.ok(files.includes(file), file);
-  assert.deepEqual(
-    files.filter(
-      (file) =>
-        !/^(?:README\.md|LICENSE|package\.json|build\/?|build\/[^/]+\.(?:js|js\.map|d\.ts))$/.test(
-          file
-        )
-    ),
-    []
+  const expected = [
+    'README.md',
+    'LICENSE',
+    'package.json',
+    'build/main.js',
+    'build/main.js.map',
+    'build/main.d.ts',
+    'build/x509.d.ts',
+    'build/NOTICE.txt',
+  ];
+  assert.deepEqual(new Set(files.filter((file) => !/^build\/?$/.test(file))), new Set(expected));
+  assert.match(
+    run(work, 'tar', ['-xOf', archive, 'package/build/NOTICE.txt']),
+    /@peculiar\/asn1-schema/
   );
 }
 
@@ -83,14 +87,9 @@ function install(label, extra = []) {
   );
   const lock = JSON.parse(read(path.join(dir, 'package-lock.json')));
   assert.ok(!Object.keys(lock.packages).some((key) => key.endsWith('/node-forge')));
-  // The checkout is an ancestor of this directory. Fail if a runtime dependency leaks in.
-  const entry = requireFromConsumer.resolve(name);
-  const runtime = createRequire(entry);
+  // A consumer must not need a particular hoisting layout or any external ASN.1 modules.
   const manifest = JSON.parse(read(path.join(dir, 'node_modules', name, 'package.json')));
-  for (const dep of Object.keys(manifest.dependencies ?? {})) {
-    const resolved = runtime.resolve(dep === '@peculiar/utils' ? dep + '/bytes' : dep);
-    assert.ok(resolved.startsWith(dir + path.sep), resolved);
-  }
+  assert.deepEqual(manifest.dependencies ?? {}, {});
   if (label === 'mixed') {
     const schemas = Object.entries(lock.packages).filter(([key]) =>
       key.endsWith('/@peculiar/asn1-schema')

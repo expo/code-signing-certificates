@@ -124,6 +124,7 @@ function ownedCertificateData(certificate: CodeSigningCertificate): CertificateD
   return data;
 }
 
+/** @internal */
 export function getCertificateData(certificate: CodeSigningCertificate): CertificateData {
   const data = ownedCertificateData(certificate);
   const der = Buffer.from(data.der);
@@ -143,6 +144,7 @@ function ownedCSRData(request: CertificateSigningRequest): CSRData {
   return data;
 }
 
+/** @internal */
 export function getCSRData(request: CertificateSigningRequest): Pick<CSRData, 'parsed' | 'der'> {
   const data = ownedCSRData(request);
   const der = Buffer.from(data.der);
@@ -191,6 +193,7 @@ export function verifyCSR(request: CertificateSigningRequest): boolean {
   );
 }
 
+/** @internal */
 export function hasKeyUsage(
   certificate: CodeSigningCertificate,
   flag: asn1X509.KeyUsageFlags

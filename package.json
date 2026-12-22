@@ -22,7 +22,7 @@
   "main": "build/main.js",
   "types": "build/main.d.ts",
   "scripts": {
-    "tsc": "tsc -p tsconfig.build.json",
+    "tsc": "node scripts/build.mjs",
     "prepublishOnly": "yarn clean && yarn tsc",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "clean": "rm -rf build coverage coverage-integration",
@@ -39,17 +39,16 @@
     "sanity-check-signature": "tsx ./scripts/sanityCheckSignature.ts",
     "generate-expo-go-intermediate-certificate": "tsx ./scripts/generateExpoGoIntermediateCertificate.ts"
   },
-  "dependencies": {
+  "devDependencies": {
     "@peculiar/asn1-csr": "^2.11.1",
     "@peculiar/asn1-schema": "^2.11.1",
     "@peculiar/asn1-x509": "^2.11.1",
     "@peculiar/utils": "^2.0.3",
-    "asn1js": "^3.1.0"
-  },
-  "devDependencies": {
     "@tsconfig/bases": "^1.0.28",
     "@types/jest": "^30",
     "@types/node": "^24",
+    "asn1js": "^3.1.0",
+    "esbuild": "~0.28.0",
     "jest": "^30",
     "oxfmt": "0.71.0",
     "oxlint": "1.86.0",

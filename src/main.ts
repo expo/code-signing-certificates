@@ -342,9 +342,7 @@ export function generateDevelopmentCertificateFromCSR(
 ): x509.CodeSigningCertificate {
   assert(isProjectField(appId), 'Invalid project ID');
   assert(isProjectField(scopeKey) && scopeKey.length <= 255, 'Invalid scope key');
-  assert(x509.verifyCSR(csr), 'CSR not self-signed');
-  const request = x509.getCSRData(csr).parsed.certificationRequestInfo;
-  const publicKey = asn1.publicKeyFromSPKI(request.subjectPKInfo);
+  const { publicKey, subject } = x509.getVerifiedCSR(csr);
   requireRSAKey(issuerPrivateKey, 'private');
 
   // Preserve the existing local calendar arithmetic, including month overflow.
@@ -356,7 +354,7 @@ export function generateDevelopmentCertificateFromCSR(
   return x509Generation.createCertificate({
     publicKey,
     signingKey: issuerPrivateKey,
-    subject: request.subject,
+    subject,
     issuer: x509.getCertificateData(issuerCertificate).parsed.tbsCertificate.subject,
     notBefore,
     notAfter,

@@ -222,7 +222,7 @@ export function validateRSAAlgorithm(algorithm: asn1X509.AlgorithmIdentifier): v
 
 export function publicKeyFromSPKI(
   spki: asn1X509.SubjectPublicKeyInfo,
-  encoded = encodeASN(spki)
+  encoded: Buffer
 ): crypto.KeyObject {
   validateRSAAlgorithm(spki.algorithm);
   const publicKey = crypto.createPublicKey({ key: encoded, type: 'spki', format: 'der' });

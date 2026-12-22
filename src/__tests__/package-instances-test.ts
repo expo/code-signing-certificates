@@ -38,6 +38,10 @@ describe.each([
     expect(receiver.signBufferRSASHA256AndVerify(keys, certificate, message)).toBe(
       source.signBufferRSASHA256AndVerify(keys, certificate, message)
     );
+    const symbol = Symbol.for('@expo/code-signing-certificates/csr/der/v1');
+    const exportDER = Reflect.get(csr, symbol) as () => Buffer;
+    const readCSR = jest.fn(() => exportDER.call(csr));
+    Object.defineProperty(csr, symbol, { value: readCSR });
     const issued = receiver.generateDevelopmentCertificateFromCSR(
       keys,
       certificate,
@@ -45,6 +49,7 @@ describe.each([
       'authorized-project',
       '@authorized/scope'
     );
+    expect(readCSR).toHaveBeenCalledTimes(1);
     const native = new crypto.X509Certificate(receiver.convertCertificateToCertificatePEM(issued));
     expect(native.verify(keyPair.publicKey)).toBe(true);
     expect(native.subject).toBe('CN=Cross-instance requester');

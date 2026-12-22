@@ -144,10 +144,14 @@ function ownedCSRData(request: CertificateSigningRequest): CSRData {
 }
 
 /** @internal */
-export function getCSRData(request: CertificateSigningRequest): Pick<CSRData, 'parsed' | 'der'> {
+export function getCSRData(request: CertificateSigningRequest): CSRData {
   const data = ownedCSRData(request);
   const der = Buffer.from(data.der);
-  return { der, parsed: asn1.parseASN(der, asn1CSR.CertificationRequest) };
+  return {
+    der,
+    parsed: asn1.parseASN(der, asn1CSR.CertificationRequest),
+    publicKey: data.publicKey,
+  };
 }
 
 export function parseCertificate(pem: string): CodeSigningCertificate {
@@ -166,8 +170,7 @@ export function csrToPEM(request: CertificateSigningRequest): string {
   return asn1.encodePEM('CERTIFICATE REQUEST', ownedCSRData(request).der);
 }
 
-export function verifyCSR(request: CertificateSigningRequest): boolean {
-  const { parsed, publicKey } = ownedCSRData(request);
+function verifyCSR({ parsed, publicKey }: CSRData): boolean {
   const parameters = asn1.signatureParameters(parsed.signatureAlgorithm);
   let key = publicKey;
   if (parameters.padding === crypto.constants.RSA_PKCS1_PSS_PADDING) {
@@ -190,6 +193,14 @@ export function verifyCSR(request: CertificateSigningRequest): boolean {
     },
     Buffer.from(parsed.signature)
   );
+}
+
+/** @internal */
+export function getVerifiedCSR(request: CertificateSigningRequest) {
+  // Import foreign requests once so verification and issuance share one snapshot.
+  const data = getCSRData(request);
+  assert(verifyCSR(data), 'CSR not self-signed');
+  return { publicKey: data.publicKey, subject: data.parsed.certificationRequestInfo.subject };
 }
 
 /** @internal */

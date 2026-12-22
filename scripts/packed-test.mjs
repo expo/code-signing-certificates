@@ -104,34 +104,45 @@ before(() => {
   if (process.env.PACKED_OUTPUT) cpSync(tarball, process.env.PACKED_OUTPUT);
 });
 
+const packedFiles = [
+  'README.md',
+  'LICENSE',
+  'package.json',
+  'build/main.js',
+  'build/main.js.map',
+  'build/main.d.ts',
+  'build/x509.d.ts',
+  'build/NOTICE.txt',
+];
+const packedFile = (archive, file) => run(work, 'tar', ['-xOf', archive, 'package/' + file]);
+
 function checkContents(archive) {
   const files = run(work, 'tar', ['-tzf', archive])
     .trim()
     .split('\n')
     .map((entry) => entry.replace(/^package\/?/, ''))
     .filter(Boolean);
-  const expected = [
-    'README.md',
-    'LICENSE',
-    'package.json',
-    'build/main.js',
-    'build/main.js.map',
-    'build/main.d.ts',
-    'build/x509.d.ts',
-    'build/NOTICE.txt',
-  ];
-  assert.deepEqual(new Set(files.filter((file) => !/^build\/?$/.test(file))), new Set(expected));
-  const notices = run(work, 'tar', ['-xOf', archive, 'package/build/NOTICE.txt']);
-  for (const dependency of [
-    '@peculiar/asn1-csr',
-    '@peculiar/asn1-schema',
-    '@peculiar/asn1-x509',
-    '@peculiar/utils',
-    'asn1js',
-    'pvtsutils',
-    'pvutils',
-    'tslib',
-  ]) {
+  assert.deepEqual(new Set(files.filter((file) => !/^build\/?$/.test(file))), new Set(packedFiles));
+  // The source map names every bundled file. Each bundled package needs a notice.
+  const { sources } = JSON.parse(packedFile(archive, 'build/main.js.map'));
+  const bundled = new Set(
+    sources.flatMap((source) => /.*node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(source)?.[1] ?? [])
+  );
+  assert.deepEqual(
+    bundled,
+    new Set([
+      '@peculiar/asn1-csr',
+      '@peculiar/asn1-schema',
+      '@peculiar/asn1-x509',
+      '@peculiar/utils',
+      'asn1js',
+      'pvtsutils',
+      'pvutils',
+      'tslib',
+    ])
+  );
+  const notices = packedFile(archive, 'build/NOTICE.txt');
+  for (const dependency of bundled) {
     assert.ok(notices.includes(dependency + '\n'), 'Missing notice for ' + dependency);
   }
 }
@@ -150,13 +161,22 @@ toolingTest(
 
 toolingTest('npm pack includes only production artifacts', () => checkContents(tarball));
 toolingTest(
-  'Yarn Classic pack includes only production artifacts',
+  'Yarn Classic pack rebuilds, removes stale output and matches the npm archive',
   { skip: !!process.env.PACKED_TARBALL },
   () => {
-    rmSync(path.join(staging, 'build'), { recursive: true, force: true });
+    // Earlier unbundled builds emitted one module for each source file.
+    writeFileSync(path.join(staging, 'build/asn1.js'), 'stale');
     const archive = path.join(work, 'yarn.tgz');
     run(staging, 'yarn', ['pack', '--filename', archive]);
+    assert.deepEqual(
+      readdirSync(path.join(staging, 'build')).sort(),
+      packedFiles.flatMap((file) => (file.startsWith('build/') ? file.slice(6) : [])).sort()
+    );
     checkContents(archive);
+    // The installed consumers use the npm archive. It must equal the Yarn archive.
+    for (const file of packedFiles) {
+      assert.equal(packedFile(archive, file), packedFile(tarball, file), file);
+    }
   }
 );
 

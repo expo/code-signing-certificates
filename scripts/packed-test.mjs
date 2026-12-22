@@ -245,6 +245,9 @@ const typescriptConsumer = `
     validityNotBefore: new Date(0),
     validityNotAfter: new Date(),
   });
+`;
+
+const directExchange = `${typescriptConsumer}
   a.convertCSRToCSRPEM(csr);
   a.convertCertificateToCertificatePEM(cert);
 `;
@@ -255,7 +258,6 @@ function compile(dir, source) {
     path.join(root, 'node_modules/.bin/tsc'),
     [
       '--ignoreConfig',
-      '--noEmit',
       '--target',
       'es2022',
       '--module',
@@ -270,11 +272,11 @@ function compile(dir, source) {
 }
 
 test('a TypeScript consumer can use the emitted declarations', () => {
-  compile(install('single-types').dir, typescriptConsumer.replace('./second/index', name));
+  compile(install('single-types').dir, directExchange.replace('./second/index', name));
 });
 
-test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
-  const { dir } = install('types');
+function installDistinctIdentities(label) {
+  const { dir } = install(label);
   const installed = path.join(dir, 'node_modules', name);
   const second = path.join(dir, 'second', 'node_modules', name);
   cpSync(installed, second, { recursive: true });
@@ -283,7 +285,28 @@ test('synthetic distinct package identities permit typed certificate and CSR exc
   manifest.version = '0.1.0-test.999';
   writeFileSync(path.join(second, 'package.json'), JSON.stringify(manifest));
   writeFileSync(path.join(dir, 'second/index.ts'), `export * from '${name}';`);
-  compile(dir, typescriptConsumer);
+  return dir;
+}
+
+test('distinct package identities exchange certificates and CSRs through PEM', () => {
+  const dir = installDistinctIdentities('pem-types');
+  compile(
+    dir,
+    `${typescriptConsumer}
+    import assert from 'node:assert/strict';
+    assert.notEqual(a.CodeSigningCertificate, b.CodeSigningCertificate);
+    const csrPEM = b.convertCSRToCSRPEM(csr);
+    const certPEM = b.convertCertificateToCertificatePEM(cert);
+    const received = a.convertCertificatePEMToCertificate(certPEM);
+    assert.equal(a.convertCertificateToCertificatePEM(received), certPEM);
+    assert.equal(a.convertCSRToCSRPEM(a.convertCSRPEMToCSR(csrPEM)), csrPEM);
+  `
+  );
+  run(dir, process.execPath, ['consumer.js']);
+});
+
+test('synthetic distinct package identities permit typed certificate and CSR exchange', () => {
+  compile(installDistinctIdentities('types'), directExchange);
 });
 
 test('example fixtures distinguish a valid chain from each named failure', () => {

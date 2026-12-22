@@ -297,10 +297,12 @@ function extension(certificate: ReturnType<typeof certificateFixture>, oid: stri
   return extensions(certificate).find((value) => value.extnID === oid);
 }
 
+const projectId = '12345678-1234-4abc-8def-123456789abc';
+
 function issue(
   csrPEM = fixture('historical-csr.pem'),
-  appId = 'testApp',
-  scopeKey = 'testScopeKey'
+  appId = projectId,
+  scopeKey = '@example/test-app'
 ) {
   return roundtripCertificate(
     generateDevelopmentCertificateFromCSR(
@@ -423,18 +425,49 @@ describe('CSR proof of possession and issuer policy', () => {
       ]);
       const expo = extension(certificate, expectedOID)!;
       expect(expo.critical).toBe(false);
-      expect(Buffer.from(expo.extnValue.buffer).toString()).toBe('testApp,testScopeKey');
+      expect(Buffer.from(expo.extnValue.buffer).toString()).toBe(`${projectId},@example/test-app`);
     }
   );
 
-  it('keeps long Expo payloads as raw bytes without ASN.1 string wrapping', () => {
+  // A 36-byte UUID, comma and 255-byte ASCII scope can reach 292 bytes.
+  test.each([
+    [127, [0x7f]],
+    [128, [0x81, 0x80]],
+    [255, [0x81, 0xff]],
+    [256, [0x82, 0x01, 0x00]],
+    [292, [0x82, 0x01, 0x24]],
+  ] as const)('encodes a %i-byte project extension with the exact DER length', (length, header) => {
+    const scope = '@example/'.padEnd(length - projectId.length - 1, 'a');
+    const certificate = issue(undefined, projectId, scope);
+    const payload = Buffer.from(`${projectId},${scope}`, 'utf8');
+    const value = extension(certificate, expoProjectInformationOID)!.extnValue;
+    expect(Buffer.from(value.buffer)).toEqual(payload);
+    const octets = Buffer.concat([Buffer.from([0x04, ...header]), payload]);
+    expect(der(convertCertificateToCertificatePEM(certificate)).includes(octets)).toBe(true);
+  });
+
+  it('preserves a legacy UUID v1 and slash-free scope through the CLI development CSR flow', () => {
+    const legacyId = '12345678-1234-1abc-8def-123456789abc';
+    const scope = 'Legacy_Scope-42';
+    const commonName = `Development Certificate for ${legacyId}`;
+    const csr = convertCSRToCSRPEM(generateCSR(keyPair, commonName));
+    const certificate = issue(csr, legacyId, scope);
+    const native = new X509Certificate(convertCertificateToCertificatePEM(certificate));
+    expect(native.subject).toBe(`CN=${commonName}`);
+    const value = extension(certificate, expoProjectInformationOID)!.extnValue;
+    expect(Buffer.from(value.buffer).toString('utf8').split(',')).toEqual([legacyId, scope]);
+  });
+
+  it('keeps oversized Expo payloads as raw bytes without ASN.1 string wrapping', () => {
     const scope = 'scope'.repeat(80);
-    const certificate = issue(undefined, 'app', scope);
+    const certificate = issue(undefined, projectId, scope);
     const expo = extension(certificate, expoProjectInformationOID)!;
     expect(expo.critical).toBe(false);
-    expect(Buffer.from(expo.extnValue.buffer).toString()).toBe(`app,${scope}`);
+    expect(Buffer.from(expo.extnValue.buffer).toString()).toBe(`${projectId},${scope}`);
     expect(
-      der(convertCertificateToCertificatePEM(certificate)).includes(Buffer.from(`app,${scope}`))
+      der(convertCertificateToCertificatePEM(certificate)).includes(
+        Buffer.from(`${projectId},${scope}`)
+      )
     ).toBe(true);
   });
 
@@ -736,14 +769,14 @@ describe('public generation and validation contract', () => {
     );
   });
   it('preserves existing Latin-1 project bytes exactly', () => {
-    const cert = issue(undefined, 'testApp', '@test/café');
+    const cert = issue(undefined, projectId, '@test/café');
     expect(Buffer.from(extension(cert, expoProjectInformationOID)!.extnValue.buffer)).toEqual(
-      Buffer.from('testApp,@test/café', 'latin1')
+      Buffer.from(`${projectId},@test/café`, 'latin1')
     );
   });
   test.each([
     ['東京', '@test/app'],
-    ['testApp', '@test/東京'],
+    [projectId, '@test/東京'],
   ])('rejects unrepresentable project data (%s, %s)', (app, scope) => {
     expect(() => issue(undefined, app, scope)).toThrow(
       /latin.?1|encoding|character|scope|project|app.?id/i

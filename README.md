@@ -49,3 +49,24 @@ Choose script you want to run from scripts directory and look up the correspondi
 
 1. `yarn`
 1. `yarn <yarn-script-name>`
+
+## Verifying a release candidate
+
+Use Node 24 and Yarn Classic for development. Run `yarn --frozen-lockfile`, `yarn lint`,
+`yarn typecheck` and `yarn test --coverage`. The production build (`yarn tsc`) bundles
+the ASN.1 libraries together so their decorators and parser share a registry. It also
+generates declarations and third-party notices.
+
+Run `node --test scripts/packed-test.mjs` with npm, Yarn Classic, tar and OpenSSL
+available. This builds a clean candidate and checks both archive formats, installed
+consumers and certificate chains. Set `PACKED_OUTPUT` to a file path to keep the npm
+archive. To repeat the installed consumer checks on a different supported Node version,
+use the same file with the command below.
+
+```sh
+PACKED_TARBALL=/path/to/candidate.tgz node --test --test-name-pattern='^(clean|nested|mixed) /' scripts/packed-test.mjs
+```
+
+The suite compiles a cross-version consumer that exchanges PEM. Set
+`CHECK_CROSS_VERSION_TYPES=1` to additionally probe direct object assignment, which
+currently fails because the versions have separate private fields.

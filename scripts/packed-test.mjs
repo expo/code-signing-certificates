@@ -163,20 +163,26 @@ const workflows = {
   },
   'fresh CSR and issuance'(api) {
     const keys = api.generateKeyPair();
-    const request = api.convertCSRToCSRPEM(api.generateCSR(keys, 'Requester'));
+    const commonName = 'Requester 東京 🚀';
+    const request = api.convertCSRToCSRPEM(api.generateCSR(keys, commonName));
+    const projectId = '12345678-1234-4abc-8def-123456789abc';
+    const scope = '@example/'.padEnd(255, 'a');
     const issuer = api.convertCertificatePEMToCertificate(fixture('valid-certificate.pem'));
     const key = api.convertPrivateKeyPEMToPrivateKey(fixture('test-private-key.pem'));
     const issued = api.generateDevelopmentCertificateFromCSR(
       key,
       issuer,
       api.convertCSRPEMToCSR(request),
-      'app',
-      'scope'
+      projectId,
+      scope
     );
     const native = new X509Certificate(api.convertCertificateToCertificatePEM(issued));
     assert.ok(native.verify(issuer.publicKey));
     assert.ok(native.publicKey.equals(keys.publicKey));
-    assert.equal(native.subject, 'CN=Requester');
+    assert.equal(native.subject, 'CN=' + commonName);
+    // 36-byte project ID, separator and 255-byte scope in a DER OCTET STRING.
+    const payload = Buffer.from(projectId + ',' + scope);
+    assert.ok(native.raw.includes(Buffer.concat([Buffer.from([0x04, 0x82, 0x01, 0x24]), payload])));
   },
 };
 
@@ -238,6 +244,9 @@ test('openssl verifies the packed CSR and issued leaf with the example CA chain'
     );
   }
   const missing = spawnSync('openssl', [...args, 'leaf.pem'], { cwd: dir, encoding: 'utf8' });
+  assert.ifError(missing.error);
+  assert.equal(missing.signal, null);
+  if (!run(dir, 'openssl', ['version']).startsWith('LibreSSL')) assert.notEqual(missing.status, 0);
   assert.match(
     missing.stdout + missing.stderr,
     /unable to get local issuer certificate|unable to verify the first certificate/i
@@ -338,7 +347,7 @@ test('example fixtures distinguish a valid chain from each named failure', () =>
     path.join(root, 'scripts/generateCertificatesForTests.ts'),
   ]);
   const libreSSL = run(dir, 'openssl', ['version']).startsWith('LibreSSL');
-  const check = (prefix, leaf = prefix + 'Leaf.pem') => {
+  const check = (prefix, valid, leaf = prefix + 'Leaf.pem') => {
     const result = spawnSync(
       'openssl',
       [
@@ -353,12 +362,18 @@ test('example fixtures distinguish a valid chain from each named failure', () =>
       { cwd: dir, encoding: 'utf8' }
     );
     assert.ifError(result.error);
-    // Some LibreSSL versions also print OK after a validation diagnostic.
+    assert.equal(result.signal, null);
+    // Some LibreSSL versions exit successfully and print OK after a validation diagnostic.
+    if (valid) assert.equal(result.status, 0, result.stderr);
+    else if (!libreSSL) assert.notEqual(result.status, 0, result.stdout);
     return result.stdout + result.stderr;
   };
-  assert.match(check('chain'), /^chainLeaf\.pem: OK\s*$/);
-  assert.match(check('chain', 'invalidSignatureChainLeaf.pem'), /certificate signature failure/i);
-  assert.match(check('chainNotCA'), /invalid CA certificate/i);
+  assert.match(check('chain', true), /^chainLeaf\.pem: OK\s*$/);
+  assert.match(
+    check('chain', false, 'invalidSignatureChainLeaf.pem'),
+    /certificate signature failure/i
+  );
+  assert.match(check('chainNotCA', false), /invalid CA certificate/i);
   // LibreSSL 3.3.6 does not enforce the trust anchor's path length even in strict mode.
   // Check the constraint and the presence of an intermediate directly on both platforms.
   const rootProfile = run(dir, 'openssl', [
@@ -374,5 +389,6 @@ test('example fixtures distinguish a valid chain from each named failure', () =>
   const intermediate = cert('Intermediate');
   assert.ok(intermediate.ca && intermediate.verify(cert('Root').publicKey));
   assert.ok(cert('Leaf').verify(intermediate.publicKey));
-  if (!libreSSL) assert.match(check('chainPathLenViolation'), /path length constraint exceeded/i);
+  if (!libreSSL)
+    assert.match(check('chainPathLenViolation', false), /path length constraint exceeded/i);
 });

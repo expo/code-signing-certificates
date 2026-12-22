@@ -217,7 +217,10 @@ export function hasKeyUsage({ parsed }: CertificateData, flag: asn1X509.KeyUsage
   const extension = parsed.tbsCertificate.extensions?.find(
     (extension) => extension.extnID === asn1.keyUsageOID
   );
-  return !!extension && (asn1.parseKeyUsage(extension.extnValue.buffer).toNumber() & flag) !== 0;
+  if (!extension) return false;
+  const usage = asn1.parseKeyUsage(extension.extnValue.buffer);
+  // An empty BIT STRING asserts no usage and has no numeric form.
+  return usage.value.byteLength > 0 && (usage.toNumber() & flag) !== 0;
 }
 
 /** @internal */

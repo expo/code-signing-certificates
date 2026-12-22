@@ -5,6 +5,7 @@ import {
   AttributeValue,
   BasicConstraints,
   Certificate,
+  ExtendedKeyUsage,
   KeyUsage,
   KeyUsageFlags,
   Name,
@@ -374,6 +375,58 @@ it('validates a self-signed PSS certificate and rejects inconsistent PSS paramet
   expect(() => new CodeSigningCertificate(Buffer.from(AsnSerializer.serialize(cert)))).toThrow(
     'Certificate signature algorithms do not match'
   );
+});
+
+describe('usage extension encodings from other issuers', () => {
+  const validate = (extensions: { id: string; value: Uint8Array }[]) => () =>
+    validateSelfSignedCertificate(
+      createCertificate({
+        ...parameters,
+        notBefore: new Date('2020-01-01Z'),
+        notAfter: new Date('2100-01-01Z'),
+        extensions: extensions.map((extension) => ({ ...extension, critical: true })),
+      }),
+      keyPair
+    );
+  const keyUsage = (...bytes: number[]) => ({ id: '2.5.29.15', value: Uint8Array.from(bytes) });
+  const extendedKeyUsage = (...usages: string[]) => ({
+    id: '2.5.29.37',
+    value: new Uint8Array(AsnSerializer.serialize(new ExtendedKeyUsage(usages))),
+  });
+  const serverAuth = '1.3.6.1.5.5.7.3.1';
+  const codeSigning = '1.3.6.1.5.5.7.3.3';
+
+  test.each([
+    ['digitalSignature in one byte', [3, 2, 7, 0x80]],
+    // decipherOnly is the ninth usage bit and needs a second byte.
+    ['digitalSignature with decipherOnly', [3, 3, 7, 0x80, 0x80]],
+    ['every defined usage', [3, 3, 7, 0xff, 0x80]],
+  ])('accepts Key Usage with %s', (_case, bytes) => {
+    expect(validate([keyUsage(...bytes), extendedKeyUsage(codeSigning)])).not.toThrow();
+  });
+
+  test.each([
+    ['no usage bits', [3, 1, 0]],
+    ['decipherOnly alone', [3, 3, 7, 0x00, 0x80]],
+    ['every usage except digitalSignature', [3, 3, 7, 0x7f, 0x80]],
+  ])('rejects Key Usage with %s', (_case, bytes) => {
+    expect(validate([keyUsage(...bytes), extendedKeyUsage(codeSigning)])).toThrow(
+      'X509v3 Key Usage: Digital Signature not present'
+    );
+  });
+
+  test.each([[[serverAuth, codeSigning]], [[codeSigning, serverAuth]]])(
+    'accepts code signing at any position in Extended Key Usage %p',
+    (usages) => {
+      expect(validate([keyUsage(3, 2, 7, 0x80), extendedKeyUsage(...usages)])).not.toThrow();
+    }
+  );
+
+  it('rejects Extended Key Usage that lists only other purposes', () => {
+    expect(validate([keyUsage(3, 2, 7, 0x80), extendedKeyUsage(serverAuth)])).toThrow(
+      'X509v3 Extended Key Usage: Code Signing not present'
+    );
+  });
 });
 
 it('rejects plain objects at the owned certificate and CSR boundaries', () => {

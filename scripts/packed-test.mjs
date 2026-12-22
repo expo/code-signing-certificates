@@ -43,7 +43,8 @@ before(() => {
     cpSync(path.join(root, item), path.join(staging, item), { recursive: true });
   }
   writeFileSync(path.join(staging, 'unrelated.txt'), 'must stay local');
-  run(root, 'yarn', ['tsc', '--outDir', path.join(staging, 'build')]);
+  // Build from the staged checkout, with dependencies hoisted to the parent workspace.
+  run(staging, process.execPath, ['scripts/build.mjs']);
   writeFileSync(path.join(staging, 'build/obsolete.js'), 'must stay local');
   const [packed] = JSON.parse(
     run(staging, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work])
@@ -69,10 +70,19 @@ function checkContents(archive) {
     'build/NOTICE.txt',
   ];
   assert.deepEqual(new Set(files.filter((file) => !/^build\/?$/.test(file))), new Set(expected));
-  assert.match(
-    run(work, 'tar', ['-xOf', archive, 'package/build/NOTICE.txt']),
-    /@peculiar\/asn1-schema/
-  );
+  const notices = run(work, 'tar', ['-xOf', archive, 'package/build/NOTICE.txt']);
+  for (const dependency of [
+    '@peculiar/asn1-csr',
+    '@peculiar/asn1-schema',
+    '@peculiar/asn1-x509',
+    '@peculiar/utils',
+    'asn1js',
+    'pvtsutils',
+    'pvutils',
+    'tslib',
+  ]) {
+    assert.ok(notices.includes(dependency + '\n'), 'Missing notice for ' + dependency);
+  }
 }
 
 test('npm pack includes only production artifacts', () => checkContents(tarball));

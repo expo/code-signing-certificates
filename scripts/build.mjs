@@ -45,19 +45,27 @@ for (const output of Object.values(metafile.outputs)) {
     if (!isBuiltin(dependency.path)) throw new Error('Unbundled dependency: ' + dependency.path);
   }
 }
-const packages = new Set();
+// esbuild reports inputs relative to the build directory. Resolve each package
+// from its actual input, including hoisted and nested node_modules locations.
+const packages = new Map();
 for (const input of Object.keys(metafile.inputs)) {
-  if (!input.startsWith('node_modules/')) continue;
-  const [, name] = /^node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(input);
-  if (input.includes('/node_modules/')) throw new Error('Nested bundled dependency: ' + input);
-  packages.add(name);
+  if (input.startsWith('src/')) continue;
+  const match = /^((?:.*\/)?node_modules\/)((?:@[^/]+\/)?[^/]+)\//.exec(input);
+  if (!match) throw new Error('Cannot locate bundled dependency: ' + input);
+  const [, parent, name] = match;
+  const dir = path.resolve(parent, name);
+  if (packages.has(name) && packages.get(name) !== dir) {
+    throw new Error('Multiple copies of bundled dependency: ' + name);
+  }
+  packages.set(name, dir);
 }
 
 const notices = Array.from(packages)
-  .sort((a, b) => a.localeCompare(b))
-  .map((name) => {
-    const dir = path.join('node_modules', name);
+  .sort(([a], [b]) => a.localeCompare(b))
+  .map(([name, dir]) => {
     const license = name === 'tslib' ? 'LICENSE.txt' : 'LICENSE';
-    return name + '\n' + readFileSync(path.join(dir, license), 'utf8');
+    const text = readFileSync(path.join(dir, license), 'utf8');
+    if (!text.trim()) throw new Error('Empty license for ' + name);
+    return name + '\n' + text;
   });
 writeFileSync(path.join(outdir, 'NOTICE.txt'), notices.join('\n'));

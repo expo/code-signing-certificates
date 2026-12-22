@@ -5,10 +5,12 @@ import * as crypto from 'node:crypto';
 
 import * as asn1 from './asn1';
 
+type Validity = { notBefore: Date; notAfter: Date };
 type CertificateData = {
   native: crypto.X509Certificate;
   parsed: asn1X509.Certificate;
   der: Buffer;
+  validity: Validity;
 };
 type CSRData = {
   parsed: asn1CSR.CertificationRequest;
@@ -33,9 +35,12 @@ function certificateDate(text: string): Date {
   return parsed;
 }
 
+function copyValidity({ notBefore, notAfter }: Validity): Validity {
+  return { notBefore: new Date(notBefore), notAfter: new Date(notAfter) };
+}
+
 export class CodeSigningCertificate {
   readonly #data: CertificateData;
-  readonly #validity: { notBefore: Date; notAfter: Date };
 
   constructor(pemOrDER: string | Uint8Array) {
     const der =
@@ -52,7 +57,7 @@ export class CodeSigningCertificate {
     assert(native.publicKey.asymmetricKeyType === 'rsa', 'Expected RSA public key');
     if (!native.raw.equals(der))
       throw new Error('Certificate encoding does not match native representation');
-    this.#validity = {
+    const validity = {
       notBefore: certificateDate(native.validFrom),
       notAfter: certificateDate(native.validTo),
     };
@@ -66,7 +71,7 @@ export class CodeSigningCertificate {
         asn1.parseASN(extension.extnValue.buffer, asn1X509.ExtendedKeyUsage);
       }
     }
-    this.#data = { native, parsed, der };
+    this.#data = { native, parsed, der, validity };
     certificates.set(this, this.#data);
   }
 
@@ -79,10 +84,7 @@ export class CodeSigningCertificate {
   }
 
   get validity(): { notBefore: Date; notAfter: Date } {
-    return {
-      notBefore: new Date(this.#validity.notBefore),
-      notAfter: new Date(this.#validity.notAfter),
-    };
+    return copyValidity(this.#data.validity);
   }
 }
 
@@ -110,15 +112,20 @@ export class CertificateSigningRequest {
   }
 }
 
-function ownedCertificateData(certificate: CodeSigningCertificate): CertificateData {
+/**
+ * Returns the state this package copy parsed for a certificate. A certificate from another
+ * package copy is read once, so callers must take every fact from the returned snapshot
+ * and never from the object's public getters.
+ *
+ * @internal
+ */
+export function ownedCertificateData(certificate: CodeSigningCertificate): CertificateData {
   const data = certificates.get(certificate);
   if (!data) {
-    assert(
-      typeof certificate?.[certificateDER] === 'function',
-      'Expected package-owned certificate'
-    );
+    const exportDER = certificate?.[certificateDER];
+    assert(typeof exportDER === 'function', 'Expected package-owned certificate');
     // Treat transferred bytes as fresh input, applying every local parser check.
-    return ownedCertificateData(new CodeSigningCertificate(certificate[certificateDER]()));
+    return ownedCertificateData(new CodeSigningCertificate(exportDER.call(certificate)));
   }
   return data;
 }
@@ -131,14 +138,16 @@ export function getCertificateData(certificate: CodeSigningCertificate): Certifi
     der,
     native: new crypto.X509Certificate(der),
     parsed: asn1.parseASN(der, asn1X509.Certificate),
+    validity: copyValidity(data.validity),
   };
 }
 
 function ownedCSRData(request: CertificateSigningRequest): CSRData {
   const data = requests.get(request);
   if (!data) {
-    assert(typeof request?.[csrDER] === 'function', 'Expected package-owned CSR');
-    return ownedCSRData(new CertificateSigningRequest(request[csrDER]()));
+    const exportDER = request?.[csrDER];
+    assert(typeof exportDER === 'function', 'Expected package-owned CSR');
+    return ownedCSRData(new CertificateSigningRequest(exportDER.call(request)));
   }
   return data;
 }
@@ -204,18 +213,16 @@ export function getVerifiedCSR(request: CertificateSigningRequest) {
 }
 
 /** @internal */
-export function hasKeyUsage(
-  certificate: CodeSigningCertificate,
-  flag: asn1X509.KeyUsageFlags
-): boolean {
-  const extension = ownedCertificateData(certificate).parsed.tbsCertificate.extensions?.find(
+export function hasKeyUsage({ parsed }: CertificateData, flag: asn1X509.KeyUsageFlags): boolean {
+  const extension = parsed.tbsCertificate.extensions?.find(
     (extension) => extension.extnID === asn1.keyUsageOID
   );
   return !!extension && (asn1.parseKeyUsage(extension.extnValue.buffer).toNumber() & flag) !== 0;
 }
 
-export function hasExtendedKeyUsage(certificate: CodeSigningCertificate, oid: string): boolean {
-  const extension = ownedCertificateData(certificate).parsed.tbsCertificate.extensions?.find(
+/** @internal */
+export function hasExtendedKeyUsage({ parsed }: CertificateData, oid: string): boolean {
+  const extension = parsed.tbsCertificate.extensions?.find(
     (extension) => extension.extnID === asn1.extendedKeyUsageOID
   );
   return (
@@ -224,14 +231,14 @@ export function hasExtendedKeyUsage(certificate: CodeSigningCertificate, oid: st
   );
 }
 
-export function isCertificateSelfIssued(certificate: CodeSigningCertificate): boolean {
-  const { parsed } = ownedCertificateData(certificate);
+/** @internal */
+export function isCertificateSelfIssued({ parsed }: CertificateData): boolean {
   return asn1
     .encodeASN(parsed.tbsCertificate.issuer)
     .equals(asn1.encodeASN(parsed.tbsCertificate.subject));
 }
 
-export function verifyCertificateSelfSignature(certificate: CodeSigningCertificate): boolean {
-  const { native } = ownedCertificateData(certificate);
+/** @internal */
+export function verifyCertificateSelfSignature({ native }: CertificateData): boolean {
   return native.verify(native.publicKey);
 }

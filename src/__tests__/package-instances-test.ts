@@ -57,6 +57,49 @@ describe.each([
     expect(source.convertCSRToCSRPEM(csr)).toBe(csrPEM);
   });
 
+  it('reads a foreign certificate once per call and never through its public getters', () => {
+    const [source, receiver] = implementations();
+    const certificate = source.generateSelfSignedCodeSigningCertificate({
+      keyPair,
+      commonName: 'Single snapshot',
+      validityNotBefore: new Date('2020-01-01Z'),
+      validityNotAfter: new Date('2100-01-01Z'),
+    });
+    const csr = receiver.generateCSR(keyPair, 'Single snapshot requester');
+    // Count reads through wrappers that return the certificate's own unchanged values.
+    const symbol = Symbol.for('@expo/code-signing-certificates/certificate/der/v1');
+    const exportDER = Reflect.get(certificate, symbol) as () => Buffer;
+    const readDER = jest.fn(() => exportDER.call(certificate));
+    Object.defineProperty(certificate, symbol, { value: readDER });
+    const readGetter = jest.fn((property: 'publicKey' | 'validity'): unknown =>
+      Reflect.get(source.CodeSigningCertificate.prototype, property, certificate)
+    );
+    for (const property of ['publicKey', 'validity'] as const) {
+      Object.defineProperty(certificate, property, { get: () => readGetter(property) });
+    }
+
+    const message = Buffer.from('Single snapshot');
+    const operations = [
+      () => receiver.validateSelfSignedCertificate(certificate, keyPair),
+      () => receiver.signBufferRSASHA256AndVerify(keys, certificate, message),
+      () => receiver.generateDevelopmentCertificateFromCSR(keys, certificate, csr, 'app', 'scope'),
+      () => receiver.convertCertificateToCertificatePEM(certificate),
+    ];
+    for (const operation of operations) {
+      readDER.mockClear();
+      operation();
+      expect(readDER).toHaveBeenCalledTimes(1);
+    }
+    // The source copy owns the certificate and needs no transfer.
+    readDER.mockClear();
+    source.validateSelfSignedCertificate(certificate, keyPair);
+    source.signBufferRSASHA256AndVerify(keys, certificate, message);
+    expect(readDER).not.toHaveBeenCalled();
+    expect(readGetter).not.toHaveBeenCalled();
+    expect(certificate.publicKey.equals(keyPair.publicKey)).toBe(true);
+    expect(readGetter).toHaveBeenCalledTimes(1);
+  });
+
   it('copies exported bytes and revalidates transferred certificate and CSR encodings', () => {
     const [source, receiver] = implementations();
     const certificate = source.convertCertificatePEMToCertificate(

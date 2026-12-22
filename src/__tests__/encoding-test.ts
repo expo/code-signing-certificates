@@ -30,6 +30,7 @@ import {
   convertCSRToCSRPEM,
   convertKeyPairPEMToKeyPair,
   generateCSR,
+  signBufferRSASHA256AndVerify,
   validateSelfSignedCertificate,
 } from '../main';
 import { CertificateSigningRequest, getCertificateData, getCSRData } from '../x509';
@@ -382,6 +383,31 @@ it('rejects plain objects at the owned certificate and CSR boundaries', () => {
   expect(() => convertCSRToCSRPEM({} as CertificateSigningRequest)).toThrow(
     'Expected package-owned CSR'
   );
+  // An object that only imitates the public getters is not a certificate.
+  const certificate = convertCertificatePEMToCertificate(
+    readFileSync(path.join(__dirname, 'fixtures/valid-certificate.pem'), 'utf8')
+  );
+  const imitation = {
+    publicKey: certificate.publicKey,
+    validity: certificate.validity,
+  } as CodeSigningCertificate;
+  const csr = generateCSR(keyPair, 'Owned boundary');
+  for (const operation of [
+    () => validateSelfSignedCertificate(imitation, keyPair),
+    () => signBufferRSASHA256AndVerify(keyPair.privateKey, imitation, Buffer.from('message')),
+    () => generateDevelopmentCertificateFromCSR(keyPair.privateKey, imitation, csr, 'app', 'scope'),
+  ]) {
+    expect(operation).toThrow('Expected package-owned certificate');
+  }
+  expect(() =>
+    generateDevelopmentCertificateFromCSR(
+      keyPair.privateKey,
+      certificate,
+      {} as CertificateSigningRequest,
+      'app',
+      'scope'
+    )
+  ).toThrow('Expected package-owned CSR');
 });
 
 // Control the high bit explicitly. A random assertion on the encoded length would be flaky

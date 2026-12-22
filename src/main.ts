@@ -227,32 +227,32 @@ export function validateSelfSignedCertificate(
   certificate: x509.CodeSigningCertificate,
   keyPair: RSAKeyPair
 ): void {
-  if (!x509.isCertificateSelfIssued(certificate)) {
+  // Check one snapshot. A certificate from another package copy is imported once.
+  const data = x509.ownedCertificateData(certificate);
+  if (!x509.isCertificateSelfIssued(data)) {
     throw new Error(
       'Certificate issuer hash does not match subject hash, indicating certificate is not self-signed.'
     );
   }
 
   const now = new Date();
-  if (certificate.validity.notBefore > now || certificate.validity.notAfter < now) {
+  if (data.validity.notBefore > now || data.validity.notAfter < now) {
     throw new Error('Certificate validity expired');
   }
 
-  if (!x509.hasKeyUsage(certificate, asn1X509.KeyUsageFlags.digitalSignature)) {
+  if (!x509.hasKeyUsage(data, asn1X509.KeyUsageFlags.digitalSignature)) {
     throw new Error('X509v3 Key Usage: Digital Signature not present');
   }
-  if (!x509.hasExtendedKeyUsage(certificate, asn1X509.id_kp_codeSigning)) {
+  if (!x509.hasExtendedKeyUsage(data, asn1X509.id_kp_codeSigning)) {
     throw new Error('X509v3 Extended Key Usage: Code Signing not present');
   }
-  const isValid = x509.verifyCertificateSelfSignature(certificate);
+  const isValid = x509.verifyCertificateSelfSignature(data);
   if (!isValid) {
     throw new Error('Certificate signature not valid');
   }
 
   requireKeyPair(keyPair);
-  requireRSAKey(certificate.publicKey, 'public');
-  const certificatePublicKey = certificate.publicKey;
-  if (!arePublicKeysEqual(certificatePublicKey, keyPair.publicKey)) {
+  if (!arePublicKeysEqual(data.native.publicKey, keyPair.publicKey)) {
     throw new Error('Certificate pubic key does not match key pair public key');
   }
 
@@ -278,7 +278,8 @@ export function signBufferRSASHA256AndVerify(
   bufferToSign: Buffer
 ): string {
   requireRSAKey(privateKey, 'private');
-  requireRSAKey(certificate.publicKey, 'public');
+  // Verify against the key in the certificate encoding, read once.
+  const { publicKey } = x509.ownedCertificateData(certificate).native;
   const digestSignature = crypto.sign('sha256', bufferToSign, {
     key: privateKey,
     padding: crypto.constants.RSA_PKCS1_PADDING,
@@ -286,10 +287,7 @@ export function signBufferRSASHA256AndVerify(
   const isValidSignature = crypto.verify(
     'sha256',
     bufferToSign,
-    {
-      key: certificate.publicKey,
-      padding: crypto.constants.RSA_PKCS1_PADDING,
-    },
+    { key: publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
     digestSignature
   );
 

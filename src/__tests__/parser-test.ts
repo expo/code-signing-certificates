@@ -1,7 +1,7 @@
 import { CertificationRequest } from '@peculiar/asn1-csr';
 import { AsnParser, AsnSerializer, OctetString } from '@peculiar/asn1-schema';
 import { AlgorithmIdentifier, Certificate, Extension } from '@peculiar/asn1-x509';
-import { BitString, Constructed, fromBER, ObjectIdentifier, Sequence } from 'asn1js';
+import { BitString, Constructed, fromBER, Integer, ObjectIdentifier, Sequence } from 'asn1js';
 import { readFileSync } from 'fs';
 import path from 'path';
 
@@ -110,10 +110,67 @@ describe('strict certificate and CSR parser boundaries', () => {
     expect(() => parseCSR(request)).toThrow('Unsupported RSA-PSS signature hash');
   });
 
-  it('rejects inner/outer certificate signature algorithm disagreement', () => {
-    const value = certificate();
-    value.signatureAlgorithm.algorithm = '1.2.840.113549.1.1.12';
-    expect(() => parseCertificate(value)).toThrow('Certificate signature algorithms do not match');
+  const nullParameters = new Uint8Array([5, 0]).buffer;
+  const pssParameters = (...trailer: Constructed[]) =>
+    new AlgorithmIdentifier({
+      algorithm: '1.2.840.113549.1.1.10',
+      parameters: new Sequence({
+        value: [
+          new Constructed({
+            idBlock: { tagClass: 3, tagNumber: 0 },
+            value: [
+              new Sequence({ value: [new ObjectIdentifier({ value: '2.16.840.1.101.3.4.2.1' })] }),
+            ],
+          }),
+          ...trailer,
+        ],
+      }).toBER(false),
+    });
+  // After the first pair, each pair encodes the same verification parameters differently.
+  test.each([
+    [
+      'a different digest',
+      new AlgorithmIdentifier({ algorithm: '1.2.840.113549.1.1.11', parameters: nullParameters }),
+      new AlgorithmIdentifier({ algorithm: '1.2.840.113549.1.1.12', parameters: nullParameters }),
+    ],
+    [
+      'the alternative SHA-1 signature identifier',
+      new AlgorithmIdentifier({ algorithm: '1.2.840.113549.1.1.5', parameters: nullParameters }),
+      new AlgorithmIdentifier({ algorithm: '1.3.14.3.2.29', parameters: nullParameters }),
+    ],
+    [
+      'omitted NULL parameters',
+      new AlgorithmIdentifier({ algorithm: '1.2.840.113549.1.1.11', parameters: nullParameters }),
+      new AlgorithmIdentifier({ algorithm: '1.2.840.113549.1.1.11' }),
+    ],
+    [
+      'an explicit default RSA-PSS trailer',
+      pssParameters(),
+      pssParameters(
+        new Constructed({
+          idBlock: { tagClass: 3, tagNumber: 3 },
+          value: [new Integer({ value: 1 })],
+        })
+      ),
+    ],
+  ])('rejects an outer certificate signature algorithm with %s', (_case, inner, outer) => {
+    for (const [signed, unsigned] of [
+      [inner, outer],
+      [outer, inner],
+    ] as const) {
+      const value = certificate();
+      value.tbsCertificate.signature = signed;
+      value.signatureAlgorithm = unsigned;
+      expect(() => parseCertificate(value)).toThrow(
+        'Certificate signature algorithms do not match'
+      );
+    }
+    // Either encoding is acceptable when both fields agree.
+    for (const algorithm of [inner, outer]) {
+      const value = certificate();
+      value.tbsCertificate.signature = value.signatureAlgorithm = algorithm;
+      expect(() => parseCertificate(value)).not.toThrow();
+    }
   });
 
   it('rejects unsupported CSR signature algorithms and inappropriate parameters', () => {

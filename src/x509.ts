@@ -48,10 +48,7 @@ export class CodeSigningCertificate {
         ? asn1.decodePEM(pemOrDER, ['CERTIFICATE', 'X509 CERTIFICATE', 'TRUSTED CERTIFICATE'])
         : Buffer.from(pemOrDER);
     const { parsed } = asn1.parseSignedASN(der, 'certificate', asn1X509.Certificate);
-    const inner = asn1.signatureParameters(parsed.tbsCertificate.signature);
-    const outer = asn1.signatureParameters(parsed.signatureAlgorithm);
-    if (JSON.stringify(inner) !== JSON.stringify(outer))
-      throw new Error('Certificate signature algorithms do not match');
+    asn1.signatureParameters(parsed.signatureAlgorithm);
     asn1.validateRSAAlgorithm(parsed.tbsCertificate.subjectPublicKeyInfo.algorithm);
     const native = new crypto.X509Certificate(der);
     assert(native.publicKey.asymmetricKeyType === 'rsa', 'Expected RSA public key');

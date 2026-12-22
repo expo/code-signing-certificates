@@ -209,6 +209,16 @@ export function parseSignedASN<T>(
   const spki = sequence(content[spkiIndex]!);
   if (spki.length !== 2) throw new Error('Invalid SubjectPublicKeyInfo');
   validateBitString(spki[1]!);
+  // RFC 5280 requires the signed and outer algorithm identifiers to be the same.
+  // OpenSSL cannot verify a certificate when their encodings differ.
+  if (
+    kind === 'certificate' &&
+    !Buffer.from(content[spkiIndex - 4]!.valueBeforeDecodeView).equals(
+      Buffer.from(outer[1]!.valueBeforeDecodeView)
+    )
+  ) {
+    throw new Error('Certificate signature algorithms do not match');
+  }
   return {
     parsed: asn1Schema.AsnParser.fromASN(decoded, type, { berOptions: parseOptions }),
     publicKeyDER: Buffer.from(content[spkiIndex]!.valueBeforeDecodeView),

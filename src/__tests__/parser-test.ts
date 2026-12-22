@@ -1,7 +1,7 @@
 import { CertificationRequest } from '@peculiar/asn1-csr';
 import { AsnParser, AsnSerializer, OctetString } from '@peculiar/asn1-schema';
-import { Certificate, Extension } from '@peculiar/asn1-x509';
-import { BitString, fromBER, Sequence } from 'asn1js';
+import { AlgorithmIdentifier, Certificate, Extension } from '@peculiar/asn1-x509';
+import { BitString, Constructed, fromBER, ObjectIdentifier, Sequence } from 'asn1js';
 import { readFileSync } from 'fs';
 import path from 'path';
 
@@ -27,6 +27,25 @@ const parseCSR = (value: CertificationRequest) =>
   convertCSRPEMToCSR(pem(AsnSerializer.serialize(value), 'CERTIFICATE REQUEST'));
 
 describe('strict certificate and CSR parser boundaries', () => {
+  test.each([
+    [
+      'CERTIFICATE',
+      certificateDER,
+      convertCertificatePEMToCertificate,
+      pem(csrDER, 'CERTIFICATE REQUEST'),
+    ],
+    ['CERTIFICATE REQUEST', csrDER, convertCSRPEMToCSR, pem(certificateDER, 'CERTIFICATE')],
+  ] as const)(
+    'requires a complete first %s block when PEMs are adjacent',
+    (label, bytes, parse, other) => {
+      const first = pem(bytes, label).replaceAll('\n', '');
+      const footer = `-----END ${label}-----`;
+      expect(() => parse(first + other.replaceAll('\n', ''))).not.toThrow();
+      expect(() => parse(first.replace(footer, '') + first)).toThrow();
+      expect(() => parse(first.replace(footer, '-----END PUBLIC KEY-----') + first)).toThrow();
+    }
+  );
+
   test.each([
     [certificateDER, 'CERTIFICATE', convertCertificatePEMToCertificate],
     [csrDER, 'CERTIFICATE REQUEST', convertCSRPEMToCSR],
@@ -63,6 +82,32 @@ describe('strict certificate and CSR parser boundaries', () => {
     value.tbsCertificate.extensions!.find((ext) => ext.extnID === '2.5.29.15')!.extnValue =
       new OctetString(Uint8Array.from(bytes));
     expect(() => parseCertificate(value)).toThrow('Invalid Key Usage BIT STRING');
+  });
+
+  test.each([
+    ['implicit SHA-1', undefined],
+    ['SHA-384', '2.16.840.1.101.3.4.2.2'],
+    ['SHA-512', '2.16.840.1.101.3.4.2.3'],
+  ] as const)('rejects RSA-PSS with %s during certificate and CSR import', (_name, oid) => {
+    const parameters = new Sequence();
+    if (oid) {
+      parameters.valueBlock.value.push(
+        new Constructed({
+          idBlock: { tagClass: 3, tagNumber: 0 },
+          value: [new Sequence({ value: [new ObjectIdentifier({ value: oid })] })],
+        })
+      );
+    }
+    const pss = new AlgorithmIdentifier({
+      algorithm: '1.2.840.113549.1.1.10',
+      parameters: parameters.toBER(false),
+    });
+    const cert = certificate();
+    cert.signatureAlgorithm = cert.tbsCertificate.signature = pss;
+    const request = csr();
+    request.signatureAlgorithm = pss;
+    expect(() => parseCertificate(cert)).toThrow('Unsupported RSA-PSS signature hash');
+    expect(() => parseCSR(request)).toThrow('Unsupported RSA-PSS signature hash');
   });
 
   it('rejects inner/outer certificate signature algorithm disagreement', () => {

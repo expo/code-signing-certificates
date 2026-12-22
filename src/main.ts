@@ -21,11 +21,14 @@ function requireKeyPair(keyPair: RSAKeyPair): void {
   requireRSAKey(keyPair.privateKey, 'private');
 }
 
-function normalizeKeyPEM(pem: string): string {
-  return pem
-    .split(/(?<=-----)\s+|\s+(?=-----)|\r\n|\r|\n/)
-    .map((line) => line.trim())
-    .join('\n');
+function isProjectField(value: string): boolean {
+  // Native clients split on commas and trim each field. Preserve accepted values exactly.
+  return (
+    typeof value === 'string' &&
+    /^[ -~]+$/.test(value) &&
+    !value.includes(',') &&
+    value.trim() === value
+  );
 }
 
 const codeSigningExtensions = [
@@ -103,7 +106,11 @@ export function convertKeyPairPEMToKeyPair({
 export function convertPublicKeyPEMToPublicKey(publicKeyPEM: string): crypto.KeyObject {
   const label = publicKeyPEM.match(/-----BEGIN ([^-]+)-----/)?.[1];
   assert(label === 'PUBLIC KEY' || label === 'RSA PUBLIC KEY', 'Expected a public key PEM');
-  const key = crypto.createPublicKey(normalizeKeyPEM(publicKeyPEM));
+  const key = crypto.createPublicKey({
+    key: asn1.decodePEM(publicKeyPEM, [label]),
+    format: 'der',
+    type: label === 'RSA PUBLIC KEY' ? 'pkcs1' : 'spki',
+  });
   requireRSAKey(key, 'public');
   return key;
 }
@@ -116,7 +123,11 @@ export function convertPublicKeyPEMToPublicKey(publicKeyPEM: string): crypto.Key
 export function convertPrivateKeyPEMToPrivateKey(privateKeyPEM: string): crypto.KeyObject {
   const label = privateKeyPEM.match(/-----BEGIN ([^-]+)-----/)?.[1];
   assert(label === 'PRIVATE KEY' || label === 'RSA PRIVATE KEY', 'Expected a private key PEM');
-  const key = crypto.createPrivateKey(normalizeKeyPEM(privateKeyPEM));
+  const key = crypto.createPrivateKey({
+    key: asn1.decodePEM(privateKeyPEM, [label]),
+    format: 'der',
+    type: label === 'RSA PRIVATE KEY' ? 'pkcs1' : 'pkcs8',
+  });
   requireRSAKey(key, 'private');
   return key;
 }
@@ -325,6 +336,8 @@ export function generateDevelopmentCertificateFromCSR(
   appId: string,
   scopeKey: string
 ): x509.CodeSigningCertificate {
+  assert(isProjectField(appId), 'Invalid project ID');
+  assert(isProjectField(scopeKey) && scopeKey.length <= 255, 'Invalid scope key');
   assert(x509.verifyCSR(csr), 'CSR not self-signed');
   const request = x509.getCSRData(csr).parsed.certificationRequestInfo;
   const publicKey = asn1.publicKeyFromSPKI(request.subjectPKInfo);

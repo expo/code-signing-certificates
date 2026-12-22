@@ -458,17 +458,16 @@ describe('CSR proof of possession and issuer policy', () => {
     expect(Buffer.from(value.buffer).toString('utf8').split(',')).toEqual([legacyId, scope]);
   });
 
-  it('keeps oversized Expo payloads as raw bytes without ASN.1 string wrapping', () => {
-    const scope = 'scope'.repeat(80);
-    const certificate = issue(undefined, projectId, scope);
-    const expo = extension(certificate, expoProjectInformationOID)!;
-    expect(expo.critical).toBe(false);
-    expect(Buffer.from(expo.extnValue.buffer).toString()).toBe(`${projectId},${scope}`);
-    expect(
-      der(convertCertificateToCertificatePEM(certificate)).includes(
-        Buffer.from(`${projectId},${scope}`)
-      )
-    ).toBe(true);
+  test.each(['', 'café', '東京', '🚀', 'a,b', ' a', 'a ', 'a\nb', 'a\0b', 'a\x7f'])(
+    'rejects a nonportable project ID or scope key %p',
+    (value) => {
+      expect(() => issue(undefined, value)).toThrow('Invalid project ID');
+      expect(() => issue(undefined, projectId, value)).toThrow('Invalid scope key');
+    }
+  );
+
+  test.each([256, 400])('rejects a %i-character scope key', (length) => {
+    expect(() => issue(undefined, projectId, 'a'.repeat(length))).toThrow('Invalid scope key');
   });
 
   test.each([
@@ -596,13 +595,20 @@ describe('key layout compatibility', () => {
       const second = alternate.export({ type, format: 'pem' }).toString();
       const layouts = {
         compact: lines.join(''),
-        nonbreaking: lines.join('\u00a0'),
-        formFeed: lines.join('\f'),
-        lineSeparator: lines.join('\u2028'),
+        // All ECMAScript WhiteSpace and LineTerminator characters, including the BOM.
+        ...Object.fromEntries(
+          Array.from(
+            '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff',
+            (separator) => [separator.charCodeAt(0), lines.join(separator)]
+          )
+        ),
         headerJoined: pem.replace('\n', ''),
         footerJoined: pem.replace('\n-----END', '-----END'),
         quoted: '"' + pem + '"',
         prefixed: 'KEY=' + pem,
+        doubleQuotedAssignment: 'KEY="' + pem + '"',
+        singleQuotedAssignment: "KEY='" + lines.join('') + "'",
+        mixedWhitespace: lines.join('\ufeff\u2003\u2029\v\t'),
         adjacent: pem + second,
         separate: pem + '\n' + second,
       };
@@ -618,6 +624,15 @@ describe('key layout compatibility', () => {
       expect(failures).toEqual([]);
     }
   );
+
+  test.each([
+    ['escaped newlines', publicKeyPEM.replaceAll('\n', '\\n')],
+    ['zero-width space', publicKeyPEM.replace('\n', '\u200b')],
+    ['mismatched footer', publicKeyPEM.replace('END PUBLIC KEY', 'END PRIVATE KEY')],
+    ['missing footer', publicKeyPEM.split('-----END')[0]!],
+  ])('rejects %s in the first key even when a valid key follows', (_case, invalid) => {
+    expect(() => convertPublicKeyPEMToPublicKey(invalid + publicKeyPEM)).toThrow();
+  });
 
   it('preserves mixed key layouts through the pair converter', () => {
     const pair = convertKeyPairPEMToKeyPair({
@@ -716,10 +731,18 @@ describe('public generation and validation contract', () => {
       'validityNotAfter must be later than validityNotBefore'
     );
   });
-  it('characterizes ordered instants that encode to the same second', () => {
-    const cert = generate('Short', new Date(+start + 100), new Date(+start + 900));
-    expect(cert.validity).toEqual({ notBefore: start, notAfter: start });
-  });
+  test.each([
+    [100, 0],
+    [200, 1000],
+  ])(
+    'accepts an 800 ms lifetime starting at offset %i ms and truncates each endpoint',
+    (offset, encodedEnd) => {
+      const before = new Date(+start + offset);
+      const after = new Date(+before + 800);
+      const cert = roundtripCertificate(generate('Short', before, after));
+      expect(cert.validity).toEqual({ notBefore: start, notAfter: new Date(+start + encodedEnd) });
+    }
+  );
   test.each([+start - 1, +end + 1])(
     'rejects a time one millisecond outside the interval (%p)',
     (now) => {
@@ -766,20 +789,6 @@ describe('public generation and validation contract', () => {
     expect(verifyCSR(pem)).toBe(true);
     expect(new X509Certificate(convertCertificateToCertificatePEM(issue(pem))).subject).toBe(
       'CN=' + name
-    );
-  });
-  it('preserves existing Latin-1 project bytes exactly', () => {
-    const cert = issue(undefined, projectId, '@test/café');
-    expect(Buffer.from(extension(cert, expoProjectInformationOID)!.extnValue.buffer)).toEqual(
-      Buffer.from(`${projectId},@test/café`, 'latin1')
-    );
-  });
-  test.each([
-    ['東京', '@test/app'],
-    [projectId, '@test/東京'],
-  ])('rejects unrepresentable project data (%s, %s)', (app, scope) => {
-    expect(() => issue(undefined, app, scope)).toThrow(
-      /latin.?1|encoding|character|scope|project|app.?id/i
     );
   });
   it('rejects wrong issuer roles and non-RSA signing keys', () => {

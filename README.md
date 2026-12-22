@@ -6,8 +6,22 @@ A library for working with expo-updates code signing certificates.
 
 Keys are now native Node `KeyObject`s, and certificates and CSRs use package-owned types.
 Replace Forge type annotations with the package's exported types; Forge inspection and mutation
-methods are no longer available. Existing PEM keys, certificates, CSRs, and manifest signatures
-remain interoperable, so credentials do not need regeneration. Helpers remain synchronous.
+methods are no longer available. Existing Expo credentials and manifest signatures
+remain interoperable. Helpers remain synchronous.
+
+- PEM imports read the first block. Compact blocks, JavaScript whitespace in the Base64
+  body, surrounding quotes or assignment text, and adjacent blocks are supported.
+  Imports reject a first block with a missing or mismatched footer, invalid Base64,
+  or an unexpected label. Callers must decode literal escapes such as `\n` first.
+- Development certificate project IDs and scope keys must be nonempty printable ASCII
+  without commas or surrounding spaces. Scope keys are limited to 255 characters.
+  Legacy slash-free scopes are supported. The caller validates project identity.
+- Certificate and CSR imports reject RSA-PSS signatures with a message digest other than
+  SHA-256, including during inspection. This restriction applies to the message digest
+  independently of the MGF1 hash. Keys must be unrestricted RSA keys.
+- Self-signed generation requires a strictly later end time. Both dates are truncated
+  to whole seconds when encoded. A positive subsecond interval can encode to a single
+  instant, so use a longer interval when a usable validity window is required.
 
 [![tests](https://github.com/expo/code-signing-certificates/workflows/tests/badge.svg)](https://github.com/expo/code-signing-certificates/actions?query=workflow%3Atests)
 [![codecov](https://codecov.io/gh/expo/code-signing-certificates/branch/main/graph/badge.svg?token=tZvsh5UDLO)](https://codecov.io/gh/expo/code-signing-certificates)

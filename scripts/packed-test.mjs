@@ -2,7 +2,14 @@
 // Requires npm registry access or a warm cache, Yarn Classic, tar and openssl.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { X509Certificate, verify } from 'node:crypto';
+import {
+  X509Certificate,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  verify,
+} from 'node:crypto';
 import {
   cpSync,
   mkdirSync,
@@ -16,7 +23,7 @@ import {
 } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, mock, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -319,7 +326,170 @@ const workflows = {
     const payload = Buffer.from(projectId + ',' + scope);
     assert.ok(native.raw.includes(Buffer.concat([Buffer.from([0x04, 0x82, 0x01, 0x24]), payload])));
   },
+  'exports, key PEM conversion and class construction'(api) {
+    // Node adds these names to the ES module view of a CommonJS package.
+    const names = Object.keys(api).filter((key) => !['default', 'module.exports'].includes(key));
+    assert.deepEqual(names.sort(), publicAPI);
+    assert.equal(
+      api.expoProjectInformationOID,
+      '1.2.840.113556.1.8000.2554.43437.254.128.102.157.7894389.20439.2.1'
+    );
+    const keys = api.generateKeyPair();
+    const pems = api.convertKeyPairToPEM(keys);
+    assert.match(pems.privateKeyPEM, /^-----BEGIN RSA PRIVATE KEY-----\n/);
+    assert.match(pems.publicKeyPEM, /^-----BEGIN PUBLIC KEY-----\n/);
+    const converted = api.convertKeyPairPEMToKeyPair(pems);
+    assert.ok(converted.privateKey.equals(keys.privateKey));
+    assert.ok(converted.publicKey.equals(keys.publicKey));
+    assert.ok(api.convertPublicKeyPEMToPublicKey(pems.publicKeyPEM).equals(keys.publicKey));
+    const pem = fixture('valid-certificate.pem');
+    for (const input of [pem, der(pem)]) {
+      const certificate = new api.CodeSigningCertificate(input);
+      assert.ok(certificate.publicKey.equals(new X509Certificate(pem).publicKey));
+      assert.deepEqual(certificate.validity, {
+        notBefore: new Date('2020-01-01Z'),
+        notAfter: new Date('2040-01-01Z'),
+      });
+      assert.deepEqual(der(api.convertCertificateToCertificatePEM(certificate)), der(pem));
+    }
+  },
+  'issuance from historical digest and RSA-PSS CSRs'(api) {
+    const issuer = api.convertCertificatePEMToCertificate(fixture('other-issuer-certificate.pem'));
+    const issuerKey = api.convertPrivateKeyPEMToPrivateKey(fixture('other-private-key.pem'));
+    const requesterKey = createPublicKey(fixture('test-private-key.pem'));
+    // RSA-PSS verification serializes a key through the bundled ASN.1 schema registry.
+    for (const kind of ['md5', 'sha1', 'sha384', 'sha512', 'pss', 'pss-mgf384']) {
+      const issued = api.generateDevelopmentCertificateFromCSR(
+        issuerKey,
+        issuer,
+        api.convertCSRPEMToCSR(fixture(kind + '-csr.pem')),
+        'project',
+        '@example/scope'
+      );
+      const native = new X509Certificate(api.convertCertificateToCertificatePEM(issued));
+      assert.ok(native.verify(issuer.publicKey), kind);
+      // The MGF1-SHA384 fixture has its own key.
+      if (kind !== 'pss-mgf384') assert.ok(native.publicKey.equals(requesterKey), kind);
+    }
+  },
+  'rejections with package diagnostics'(api) {
+    const key = api.convertPrivateKeyPEMToPrivateKey(fixture('test-private-key.pem'));
+    const keys = { privateKey: key, publicKey: createPublicKey(key) };
+    const otherKey = api.convertPrivateKeyPEMToPrivateKey(fixture('other-private-key.pem'));
+    const certificate = (kind) =>
+      api.convertCertificatePEMToCertificate(fixture(kind + '-certificate.pem'));
+    const validate = (kind, pair = keys) =>
+      api.validateSelfSignedCertificate(certificate(kind), pair);
+    const issue = (file, project = 'project', scope = '@example/scope') =>
+      api.generateDevelopmentCertificateFromCSR(
+        key,
+        certificate('valid'),
+        api.convertCSRPEMToCSR(fixture(file)),
+        project,
+        scope
+      );
+    const imitation = { publicKey: keys.publicKey, validity: certificate('valid').validity };
+    const cases = [
+      [() => validate('expired'), 'Certificate validity expired'],
+      [() => validate('future'), 'Certificate validity expired'],
+      [() => validate('issuer-mismatch'), 'Certificate issuer hash does not match subject hash'],
+      [() => validate('absent-ku'), 'X509v3 Key Usage: Digital Signature not present'],
+      [() => validate('false-ku'), 'X509v3 Key Usage: Digital Signature not present'],
+      [() => validate('absent-eku'), 'X509v3 Extended Key Usage: Code Signing not present'],
+      [() => validate('false-eku'), 'X509v3 Extended Key Usage: Code Signing not present'],
+      [() => validate('invalid-signature'), 'Certificate signature not valid'],
+      [
+        () => validate('valid', { privateKey: otherKey, publicKey: createPublicKey(otherKey) }),
+        'Certificate pubic key does not match key pair public key',
+      ],
+      [() => validate('valid', { ...keys, privateKey: otherKey }), 'keyPair key mismatch'],
+      [() => validate('valid', generateKeyPairSync('ec', { namedCurve: 'prime256v1' })), 'RSA'],
+      [() => api.validateSelfSignedCertificate(imitation, keys), 'package-owned certificate'],
+      [
+        () => api.signBufferRSASHA256AndVerify(key, imitation, Buffer.alloc(0)),
+        'package-owned certificate',
+      ],
+      [
+        () => api.signBufferRSASHA256AndVerify(otherKey, certificate('valid'), Buffer.alloc(0)),
+        'Signature generated with private key not valid for certificate',
+      ],
+      [() => issue('tampered-csr.pem'), 'CSR not self-signed'],
+      [() => issue('historical-csr.pem', 'a,b'), 'Invalid project ID'],
+      [() => issue('historical-csr.pem', 'project', 'a'.repeat(256)), 'Invalid scope key'],
+      [
+        () => new api.CodeSigningCertificate(certificateWithInvalidMonth()),
+        'Invalid certificate date',
+      ],
+      [() => api.convertCSRPEMToCSR(csrWithSHA384PSS()), 'Unsupported RSA-PSS signature hash'],
+      [() => api.convertCertificatePEMToCertificate(fixture('historical-csr.pem')), 'PEM'],
+    ];
+    // The certificate fixtures are valid from 2020 to 2040.
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-06-15T12:34:56Z') });
+    try {
+      validate('valid');
+      for (const [operation, message] of cases) {
+        assert.throws(operation, (error) => {
+          assert.ok(error.message.includes(message), error.message);
+          return true;
+        });
+      }
+    } finally {
+      mock.timers.reset();
+    }
+  },
 };
+
+const publicAPI = [
+  'CodeSigningCertificate',
+  'convertCSRPEMToCSR',
+  'convertCSRToCSRPEM',
+  'convertCertificatePEMToCertificate',
+  'convertCertificateToCertificatePEM',
+  'convertKeyPairPEMToKeyPair',
+  'convertKeyPairToPEM',
+  'convertPrivateKeyPEMToPrivateKey',
+  'convertPublicKeyPEMToPublicKey',
+  'expoProjectInformationOID',
+  'generateCSR',
+  'generateDevelopmentCertificateFromCSR',
+  'generateKeyPair',
+  'generateSelfSignedCodeSigningCertificate',
+  'signBufferRSASHA256AndVerify',
+  'validateSelfSignedCertificate',
+];
+
+// Writes month 13 into notBefore and signs the certificate again. Some Node 22 builds
+// report a finite date for such a time, so each supported runtime must reject it.
+function certificateWithInvalidMonth() {
+  const bytes = der(fixture('valid-certificate.pem'));
+  const offset = bytes.indexOf('200101000000Z');
+  assert.ok(offset > 0);
+  bytes.write('201301000000Z', offset, 'ascii');
+  // The outer SEQUENCE and the signed content each have a four-byte header.
+  assert.deepEqual([bytes[0], bytes[1], bytes[4], bytes[5]], [0x30, 0x82, 0x30, 0x82]);
+  const signed = bytes.subarray(4, 8 + bytes.readUInt16BE(6));
+  const key = createPrivateKey(fixture('test-private-key.pem'));
+  const signature = sign('sha256', signed, key);
+  signature.copy(bytes, bytes.length - signature.length);
+  assert.ok(new X509Certificate(bytes).verify(createPublicKey(key)));
+  return bytes;
+}
+
+// Declares SHA-384 as the RSA-PSS message digest. Both identifiers have the same length.
+function csrWithSHA384PSS() {
+  const bytes = der(fixture('pss-csr.pem'));
+  const algorithm = bytes.indexOf(Buffer.from('2a864886f70d01010a', 'hex'));
+  const digest = bytes.indexOf(Buffer.from('608648016503040201', 'hex'), algorithm);
+  assert.ok(algorithm > 0 && digest > algorithm);
+  bytes[digest + 8] = 2;
+  return `-----BEGIN CERTIFICATE REQUEST-----\n${bytes.toString('base64')}\n-----END CERTIFICATE REQUEST-----`;
+}
+
+function copyPackage(dir) {
+  const second = path.join(dir, 'second/node_modules', name);
+  cpSync(path.join(dir, 'node_modules', name), second, { recursive: true });
+  return second;
+}
 
 for (const [label, options] of [
   ['clean', []],
@@ -336,7 +506,82 @@ for (const [label, options] of [
       });
     }
   }
+  if (label === 'mixed') {
+    consumerTest('mixed / the host ASN.1 schema works before and after package use', () => {
+      consumer ??= install(label, options);
+      const requireFromConsumer = createRequire(path.join(consumer.dir, 'package.json'));
+      const location = requireFromConsumer.resolve('@peculiar/asn1-schema');
+      assert.ok(inside(path.join(consumer.dir, 'node_modules/@peculiar/asn1-schema'), location));
+      const host = requireFromConsumer('@peculiar/asn1-schema');
+      // Apply the decorators as compiled TypeScript does: properties first, then the class.
+      class Sample {
+        constructor(values = {}) {
+          Object.assign(this, values);
+        }
+      }
+      host.AsnProp({ type: host.AsnPropTypes.Integer })(Sample.prototype, 'count');
+      host.AsnProp({ type: host.AsnPropTypes.Utf8String })(Sample.prototype, 'label');
+      host.AsnType({ type: host.AsnTypeTypes.Sequence })(Sample);
+      const roundtrip = () => {
+        const bytes = Buffer.from(
+          host.AsnSerializer.serialize(new Sample({ count: 7, label: '東京' }))
+        );
+        assert.deepEqual(bytes, Buffer.from('300b0201070c06e69db1e4baac', 'hex'));
+        const parsed = host.AsnParser.parse(bytes, Sample);
+        assert.deepEqual([parsed.count, parsed.label], [7, '東京']);
+      };
+      roundtrip();
+      workflows['fresh CSR and issuance'](consumer.api);
+      workflows['issuance from historical digest and RSA-PSS CSRs'](consumer.api);
+      roundtrip();
+    });
+  }
 }
+
+// TypeScript treats the classes of two package copies as different types. At runtime,
+// each copy accepts the other's certificates and CSRs and imports their encodings.
+consumerTest('copies / each installed copy accepts objects from the other', () => {
+  const { dir, api } = install('copies');
+  copyPackage(dir);
+  const second = createRequire(path.join(dir, 'second/package.json'))(name);
+  assert.notEqual(second.CodeSigningCertificate, api.CodeSigningCertificate);
+  for (const [source, receiver] of [
+    [api, second],
+    [second, api],
+  ]) {
+    const keys = source.generateKeyPair();
+    const certificate = source.generateSelfSignedCodeSigningCertificate({
+      keyPair: keys,
+      commonName: 'Second copy issuer',
+      validityNotBefore: new Date('2020-01-01Z'),
+      validityNotAfter: new Date('2100-01-01Z'),
+    });
+    const csr = source.generateCSR(keys, 'Second copy requester');
+    assert.equal(
+      receiver.convertCertificateToCertificatePEM(certificate),
+      source.convertCertificateToCertificatePEM(certificate)
+    );
+    assert.equal(receiver.convertCSRToCSRPEM(csr), source.convertCSRToCSRPEM(csr));
+    receiver.validateSelfSignedCertificate(certificate, keys);
+    const message = Buffer.from('second copy');
+    assert.equal(
+      receiver.signBufferRSASHA256AndVerify(keys.privateKey, certificate, message),
+      source.signBufferRSASHA256AndVerify(keys.privateKey, certificate, message)
+    );
+    const issued = receiver.generateDevelopmentCertificateFromCSR(
+      keys.privateKey,
+      certificate,
+      csr,
+      'project',
+      '@example/scope'
+    );
+    const pem = receiver.convertCertificateToCertificatePEM(issued);
+    assert.equal(source.convertCertificateToCertificatePEM(issued), pem);
+    const native = new X509Certificate(pem);
+    assert.ok(native.verify(keys.publicKey));
+    assert.equal(native.subject, 'CN=Second copy requester');
+  }
+});
 
 toolingTest('openssl verifies the packed CSR and issued leaf with the example CA chain', () => {
   const { dir, api } = install('interop');
@@ -496,9 +741,7 @@ toolingTest('declaration-only modules are private in TypeScript and Node', () =>
 
 function installDistinctIdentities(label) {
   const { dir } = install(label, nodeTypes(24));
-  const installed = path.join(dir, 'node_modules', name);
-  const second = path.join(dir, 'second', 'node_modules', name);
-  cpSync(installed, second, { recursive: true });
+  const second = copyPackage(dir);
   // Give identical declarations a distinct package identity so TypeScript cannot unify them.
   const manifest = JSON.parse(read(path.join(second, 'package.json')));
   manifest.version = '0.1.0-test.999';

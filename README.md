@@ -55,7 +55,8 @@ Choose script you want to run from scripts directory and look up the correspondi
 Use Node 24 and Yarn Classic for development. Run `yarn --frozen-lockfile`, `yarn lint`,
 `yarn typecheck` and `yarn test --coverage`. The production build (`yarn tsc`) bundles
 the ASN.1 libraries together so their decorators and parser share a registry. It also
-generates declarations and third-party notices.
+generates declarations and third-party notices. Both `npm pack` and `yarn pack` run
+this build automatically through `prepack` when lifecycle scripts are enabled.
 
 Run `node --test scripts/packed-test.mjs` with npm, Yarn Classic, tar and OpenSSL
 available. This builds a clean candidate and checks both archive formats, installed

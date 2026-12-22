@@ -33,7 +33,7 @@
   },
   "scripts": {
     "tsc": "node scripts/build.mjs",
-    "prepublishOnly": "yarn clean && yarn tsc",
+    "prepack": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json",
     "clean": "rm -rf build coverage coverage-integration",
     "lint": "oxlint --type-aware . --max-warnings=0 && yarn format-check",

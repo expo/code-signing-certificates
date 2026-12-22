@@ -43,12 +43,8 @@ before(() => {
     cpSync(path.join(root, item), path.join(staging, item), { recursive: true });
   }
   writeFileSync(path.join(staging, 'unrelated.txt'), 'must stay local');
-  // Build from the staged checkout, with dependencies hoisted to the parent workspace.
-  run(staging, process.execPath, ['scripts/build.mjs']);
-  writeFileSync(path.join(staging, 'build/obsolete.js'), 'must stay local');
-  const [packed] = JSON.parse(
-    run(staging, 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work])
-  );
+  // Both packers must build from source with dependencies hoisted to the parent workspace.
+  const [packed] = JSON.parse(run(staging, 'npm', ['pack', '--json', '--pack-destination', work]));
   tarball = path.join(work, packed.filename);
   if (process.env.PACKED_OUTPUT) cpSync(tarball, process.env.PACKED_OUTPUT);
 });
@@ -85,11 +81,24 @@ function checkContents(archive) {
   }
 }
 
+test(
+  'the file allowlist excludes stale build products',
+  { skip: !!process.env.PACKED_TARBALL },
+  () => {
+    writeFileSync(path.join(staging, 'build/obsolete.js'), 'must stay local');
+    const [packed] = JSON.parse(
+      run(staging, 'npm', ['pack', '--ignore-scripts', '--dry-run', '--json'])
+    );
+    assert.ok(!packed.files.some((file) => file.path === 'build/obsolete.js'));
+  }
+);
+
 test('npm pack includes only production artifacts', () => checkContents(tarball));
 test(
   'Yarn Classic pack includes only production artifacts',
   { skip: !!process.env.PACKED_TARBALL },
   () => {
+    rmSync(path.join(staging, 'build'), { recursive: true, force: true });
     const archive = path.join(work, 'yarn.tgz');
     run(staging, 'yarn', ['pack', '--filename', archive]);
     checkContents(archive);

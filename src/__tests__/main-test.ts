@@ -497,6 +497,10 @@ describe('CSR proof of possession and issuer policy', () => {
     ['2030-03-01T12:34:56.789Z', '2030-02-28T12:34:56.000Z', '2030-04-27T12:34:56.000Z'],
     ['2030-01-01T12:34:56.789Z', '2029-12-31T12:34:56.000Z', '2030-03-02T12:34:56.000Z'],
     ['2030-03-31T12:34:56.789Z', '2030-03-30T12:34:56.000Z', '2030-04-29T12:34:56.000Z'],
+    // Leap day. Day 59 of March 2028 is 28 April.
+    ['2028-03-01T12:34:56.789Z', '2028-02-29T12:34:56.000Z', '2028-04-28T12:34:56.000Z'],
+    // Crosses autumn daylight saving time when the suite runs in America/New_York.
+    ['2030-11-03T12:34:56.789Z', '2030-11-02T12:34:56.000Z', '2030-12-02T12:34:56.000Z'],
   ])('preserves local calendar calculation at %s', (now, before, after) => {
     jest.setSystemTime(new Date(now.replace('Z', '')));
     const certificate = issue();
@@ -510,6 +514,54 @@ describe('CSR proof of possession and issuer policy', () => {
       new Date(before.replace('Z', '')).toISOString()
     );
   });
+});
+
+// Exact instants for the zones that CI selects with TZ. The zone-independent table above
+// cannot show the hour that a daylight saving change removes or adds.
+const zoneCases: Record<string, [string, string, string, string][]> = {
+  'America/New_York': [
+    [
+      'the spring change shortens the interval by one hour',
+      '2030-03-10T16:34:56.789Z',
+      '2030-03-09T17:34:56.000Z',
+      '2030-04-08T16:34:56.000Z',
+    ],
+    [
+      'the autumn change lengthens the interval by one hour',
+      '2030-11-03T17:34:56.789Z',
+      '2030-11-02T16:34:56.000Z',
+      '2030-12-02T17:34:56.000Z',
+    ],
+    [
+      'a start in the skipped spring hour moves one hour later',
+      '2030-03-11T06:30:00.000Z',
+      '2030-03-10T07:30:00.000Z',
+      '2030-04-09T06:30:00.000Z',
+    ],
+  ],
+  'Asia/Tokyo': [
+    [
+      'the local date, which is one day ahead of UTC, selects the month',
+      '2030-06-30T16:00:00.000Z',
+      '2030-06-29T16:00:00.000Z',
+      '2030-08-28T16:00:00.000Z',
+    ],
+  ],
+};
+
+describe.each(Object.entries(zoneCases))('development validity in %s', (zone, cases) => {
+  const inZone = process.env['TZ'] === zone ? test : test.skip;
+  inZone.each(cases)('%s', (_case, now, before, after) => {
+    jest.setSystemTime(new Date(now));
+    const { notBefore, notAfter } = issue().validity;
+    expect([notBefore.toISOString(), notAfter.toISOString()]).toEqual([before, after]);
+  });
+});
+
+it('runs the zone-specific validity cases for the time zone that CI selects', () => {
+  const zone = process.env['TZ'];
+  // Without this check, a zone that has no cases would skip them all and still pass.
+  if (process.env['CI'] && zone) expect(Object.keys(zoneCases)).toContain(zone);
 });
 
 describe('native public representation', () => {

@@ -31,9 +31,12 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - run: node -p "[process.version, process.versions.openssl]"
       - run: yarn test --coverage=${{ matrix.node-version == '24.x' }}
-      - name: Check local calendar arithmetic across daylight saving time
+      # Run every test. A name filter that matches no test would still pass.
+      - name: Check local calendar arithmetic across daylight saving time and ahead of UTC
         if: matrix.node-version == '24.x'
-        run: TZ=America/New_York yarn test --testNamePattern='preserves local calendar'
+        run: |
+          TZ=America/New_York yarn test
+          TZ=Asia/Tokyo yarn test
       - uses: codecov/codecov-action@v5
         if: matrix.node-version == '24.x'
         with:

@@ -54,6 +54,14 @@ describe.each([
     expect(() => decodePEM(original.replace(`END ${label}`, 'END PUBLIC KEY'), labels)).toThrow();
   });
 
+  it('rejects an unclosed first block and whitespace-padded blocks without backtracking', () => {
+    expect(() => decodePEM(`-----BEGIN UNKNOWN-----\n${original}`, labels)).toThrow();
+    expect(() => decodePEM(`-----BEGIN ${label}-----${' '.repeat(4_000)}`, labels)).toThrow();
+    expect(() =>
+      decodePEM(`-----BEGIN ${label}-----${' '.repeat(16_000)}-----END ${label}-----`, labels)
+    ).toThrow();
+  });
+
   test.each(['', '!!!!', 'A===', 'AAA', 'AAAA====', 'Proc-Type: 4,ENCRYPTED\n\nAAAA'])(
     'rejects an empty, malformed or header-bearing body: %p',
     (body) => {

@@ -49,8 +49,9 @@ export function parseASN<T>(bytes: Uint8Array | ArrayBuffer, type: new () => T):
 }
 
 export function decodePEM(pem: string, labels: readonly string[]): Buffer {
-  const match = /-----BEGIN ([A-Z0-9 ]+)-----\s*([\s\S]*?)\s*-----END \1-----/.exec(pem);
-  if (!match || !labels.includes(match[1]!)) {
+  // A malformed first block must not absorb or be skipped in favor of a later block.
+  const match = /-----BEGIN ([A-Z0-9 ]+)-----[^-]*-----END \1-----/.exec(pem);
+  if (!match || match.index !== pem.indexOf('-----BEGIN ') || !labels.includes(match[1]!)) {
     throw new Error(`Expected ${labels.join(' or ')} PEM`);
   }
   // Keep first-block selection and whitespace compatibility; the codec validates Base64.
